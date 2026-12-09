@@ -1,6 +1,6 @@
 import { Activity, AlertTriangle, ArrowRight, CheckCircle2, LoaderCircle, PauseCircle, Radio } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { getContinuousSyncStatus } from "../lib/bridge";
+import { useMemo } from "react";
+import { useContinuousSyncStatuses } from "../lib/continuous-status";
 import type { ContinuousSyncStatus } from "../types";
 import type { ProductModel } from "./useProductModel";
 import { formatDate, workspaceState } from "./useProductModel";
@@ -42,35 +42,14 @@ function liveDetail(status: ContinuousSyncStatus | undefined) {
 
 export default function ActivityView({ model }: { model: ProductModel }) {
   const { workspaces, summaries, bindings, totalChanged, totalPending, totalConflicts, openWorkspace } = model;
-  const [liveStatuses, setLiveStatuses] = useState<Record<string, ContinuousSyncStatus>>({});
-  const [liveError, setLiveError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    const refresh = async () => {
-      try {
-        const rows = await Promise.all(
-          workspaces.map(async (workspace) => [workspace.id, await getContinuousSyncStatus(workspace.id)] as const),
-        );
-        if (disposed) return;
-        setLiveStatuses(Object.fromEntries(rows));
-        setLiveError(null);
-      } catch (error) {
-        if (!disposed) setLiveError(error instanceof Error ? error.message : String(error));
-      }
-    };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 3000);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [workspaces]);
-
-  const activeCount = useMemo(
-    () => Object.values(liveStatuses).filter((status) => status.state === "running" || status.state === "debouncing").length,
-    [liveStatuses],
+  const { rows, error: liveError } = useContinuousSyncStatuses();
+  const liveStatuses = useMemo(
+    () => Object.fromEntries(rows.map((status) => [status.workspaceId, status])),
+    [rows],
   );
+  const activeCount = workspaces.filter(({ id }) => (
+    liveStatuses[id]?.state === "running" || liveStatuses[id]?.state === "debouncing"
+  )).length;
 
   return (
     <div className="ab-view ab-activity-view">

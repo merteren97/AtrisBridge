@@ -39,3 +39,75 @@ export function combineAuthorizedRemoteMcpClients(
     return left.displayName.localeCompare(right.displayName);
   });
 }
+
+export function createRemoteMcpGrantStore(load: () => Promise<RemoteMcpClientRecord[]>) {
+  let snapshot: { clients: RemoteMcpClientRecord[]; error: string | null } = {
+    clients: [],
+    error: null,
+  };
+  let generation = 0;
+  let pending: Promise<typeof snapshot> | undefined;
+  let mutations = 0;
+  const listeners = new Set<() => void>();
+
+  function publish(next: typeof snapshot) {
+    snapshot = next;
+    listeners.forEach((listener) => listener());
+  }
+
+  function invalidate() {
+    generation += 1;
+    pending = undefined;
+  }
+
+  function refresh() {
+    if (mutations > 0) return Promise.resolve(snapshot);
+    if (pending) return pending;
+    const requestedGeneration = generation;
+    pending = load().then(
+      (clients) => {
+        if (requestedGeneration === generation) publish({ clients, error: null });
+        return snapshot;
+      },
+      (error: unknown) => {
+        if (requestedGeneration === generation) publish({ clients: [], error: String(error) });
+        return snapshot;
+      },
+    ).finally(() => {
+      if (requestedGeneration === generation) pending = undefined;
+    });
+    return pending;
+  }
+
+  async function mutate<T>(operation: () => Promise<T>, revokedPrincipal?: string): Promise<T> {
+    invalidate();
+    mutations += 1;
+    try {
+      const result = await operation();
+      if (revokedPrincipal) {
+        publish({
+          ...snapshot,
+          clients: snapshot.clients.filter((client) => client.principal !== revokedPrincipal),
+        });
+      }
+      return result;
+    } finally {
+      mutations -= 1;
+      await refresh();
+    }
+  }
+
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    refresh,
+    mutate,
+    clear() {
+      invalidate();
+      publish({ clients: [], error: null });
+    },
+  };
+}

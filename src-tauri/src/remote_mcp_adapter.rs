@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use serde_json::{json, Map, Value};
 use tauri::AppHandle;
 
@@ -45,8 +47,19 @@ fn dispatch_result(app: &AppHandle, principal: &str, message: &Value) -> Result<
         .and_then(Value::as_object)
         .ok_or_else(|| rpc_invalid("MCP params are required."))?;
     match method {
-        "server/discover" => Ok(discover_result()),
-        "tools/list" => Ok(tools_list_result()),
+        "server/discover" | "tools/list" => {
+            let started = Instant::now();
+            let result = if method == "server/discover" {
+                discover_result()
+            } else {
+                tools_list_result()
+            };
+            eprintln!(
+                "AtrisBridge MCP phase=discovery method={method} principal={principal} result=ok duration_ms={}",
+                started.elapsed().as_millis(),
+            );
+            Ok(result)
+        }
         "tools/call" => dispatch_tool_call(app, principal, params),
         "tasks/get" => dispatch_task_get(app, principal, params),
         "tasks/cancel" => dispatch_task_cancel(app, principal, params),
@@ -140,18 +153,34 @@ fn dispatch_tool_call(
         ));
     }
 
-    match mcp_dispatch::dispatch_tool(app, principal, name, arguments) {
+    let started = Instant::now();
+    eprintln!("AtrisBridge MCP phase=received method=tools/call tool={name} principal={principal}");
+    let response = match mcp_dispatch::dispatch_tool(app, principal, name, arguments) {
         Ok(value) if task_required => task_create_result(value),
         Ok(value) => Ok(call_tool_result(value, false, None)),
         Err(error) => {
+            let kind = mcp_dispatch::classify_tool_error(&error);
             let safe = local_mcp_ipc::redact_local_paths(app, &error);
             Ok(call_tool_result(
-                json!({"error": {"code": "authority_error", "message": safe}}),
+                json!({"error": {"code": kind.code(), "message": safe}}),
                 true,
                 Some(&safe),
             ))
         }
-    }
+    };
+    let outcome = match &response {
+        Ok(value) => value
+            .pointer("/structuredContent/error/code")
+            .and_then(Value::as_str)
+            .filter(|_| value.get("isError") == Some(&Value::Bool(true)))
+            .unwrap_or("ok"),
+        Err(_) => "authority_error",
+    };
+    eprintln!(
+        "AtrisBridge MCP phase=result method=tools/call tool={name} principal={principal} result={outcome} duration_ms={}",
+        started.elapsed().as_millis()
+    );
+    response
 }
 
 fn request_supports_tasks(params: &Map<String, Value>) -> bool {

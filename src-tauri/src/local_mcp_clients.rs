@@ -1,10 +1,11 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    io::Read,
+    fs::{self, File, Metadata},
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +18,8 @@ use uuid::Uuid;
 use crate::services;
 
 const SERVER_NAME: &str = "atrisbridge";
+const MAX_USER_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+static REGISTRATION_MUTATION: Mutex<()> = Mutex::new(());
 const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(6);
@@ -121,6 +124,9 @@ pub fn register_local_mcp_client(
     app: AppHandle,
     kind: LocalMcpClientKind,
 ) -> Result<LocalMcpClientStatus, String> {
+    let _mutation = REGISTRATION_MUTATION
+        .lock()
+        .map_err(|_| "MCP registration mutation lock is unavailable.")?;
     let managed = ensure_managed_companion(&app)?;
     let executable = resolve_client_executable(&app, kind)?.ok_or_else(|| {
         format!(
@@ -132,8 +138,10 @@ pub fn register_local_mcp_client(
 
     match probe_registration(&app, kind, &executable, &managed) {
         RegistrationProbe::Exact => return Ok(client_status(&app, kind, Ok(&managed))),
-        RegistrationProbe::OwnedStale => remove_registration(&app, kind, &executable)?,
-        RegistrationProbe::Absent => {}
+        RegistrationProbe::OwnedStale => {
+            repair_owned_registration(&user_settings_path(kind)?, kind, &managed)?
+        }
+        RegistrationProbe::Absent => add_registration(&app, kind, &executable, &managed.path)?,
         RegistrationProbe::Conflict(detail) => {
             return Err(format!(
                 "A different MCP server named '{SERVER_NAME}' is already configured in {}. AtrisBridge refused to overwrite it. {detail}",
@@ -148,7 +156,6 @@ pub fn register_local_mcp_client(
         }
     }
 
-    add_registration(&app, kind, &executable, &managed.path)?;
     match probe_registration(&app, kind, &executable, &managed) {
         RegistrationProbe::Exact => Ok(client_status(&app, kind, Ok(&managed))),
         RegistrationProbe::Conflict(detail)
@@ -167,6 +174,9 @@ pub fn unregister_local_mcp_client(
     app: AppHandle,
     kind: LocalMcpClientKind,
 ) -> Result<LocalMcpClientStatus, String> {
+    let _mutation = REGISTRATION_MUTATION
+        .lock()
+        .map_err(|_| "MCP registration mutation lock is unavailable.")?;
     let managed = ensure_managed_companion(&app)?;
     let executable = resolve_client_executable(&app, kind)?.ok_or_else(|| {
         format!(
@@ -544,106 +554,308 @@ fn probe_claude(
     )
 }
 
-// Gemini CLI does not expose structured "mcp get" JSON. Read only the
-// user-scope config and never overwrite an unknown AtrisBridge registration.
-fn probe_gemini(managed: &ManagedCompanion) -> RegistrationProbe {
-    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
-    let Some(home) = home else {
-        return RegistrationProbe::Error(
-            "Could not resolve Gemini CLI user settings directory.".into(),
-        );
+fn user_settings_path(kind: LocalMcpClientKind) -> Result<PathBuf, String> {
+    let (override_key, default_dir, file) = match kind {
+        LocalMcpClientKind::Codex => ("CODEX_HOME", ".codex", "config.toml"),
+        LocalMcpClientKind::Claude => ("CLAUDE_CONFIG_DIR", "", ".claude.json"),
+        LocalMcpClientKind::Gemini => ("GEMINI_CLI_HOME", "", ".gemini/settings.json"),
     };
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return RegistrationProbe::Error(
-            "Gemini CLI user settings directory is not absolute.".into(),
-        );
-    }
-    let settings = home.join(".gemini").join("settings.json");
-    let metadata = match fs::symlink_metadata(&settings) {
-        Ok(value) => value,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return RegistrationProbe::Absent
-        }
-        Err(error) => {
-            return RegistrationProbe::Error(format!(
-                "Could not inspect Gemini CLI user settings: {error}"
-            ))
-        }
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return RegistrationProbe::Error("Gemini CLI settings is not a regular file.".into());
-    }
-    const MAX_GEMINI_SETTINGS_BYTES: u64 = 1024 * 1024;
-    if metadata.len() > MAX_GEMINI_SETTINGS_BYTES {
-        return RegistrationProbe::Error(
-            "Gemini CLI user settings exceeded the safety bound.".into(),
-        );
-    }
-    let contents = match fs::read(&settings) {
-        Ok(value) if (value.len() as u64) <= MAX_GEMINI_SETTINGS_BYTES => value,
-        Ok(_) => {
-            return RegistrationProbe::Error(
-                "Gemini CLI user settings exceeded the safety bound.".into(),
+    let root = env::var_os(override_key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(default_dir)))
+        .ok_or_else(|| {
+            format!(
+                "Could not resolve {} user settings directory.",
+                kind.label()
             )
-        }
-        Err(error) => {
-            return RegistrationProbe::Error(format!(
-                "Could not read Gemini CLI user settings: {error}"
-            ))
-        }
+        })?;
+    if !root.is_absolute() {
+        return Err(format!(
+            "{} user settings directory is not absolute.",
+            kind.label()
+        ));
+    }
+    Ok(root.join(file))
+}
+
+fn read_user_settings(path: &Path) -> Result<Option<(Metadata, Vec<u8>)>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not inspect MCP user settings: {error}")),
     };
-    classify_gemini_settings(&contents, managed)
+    if !metadata.is_file() {
+        return Err("MCP user settings is not a regular file.".into());
+    }
+    if metadata.len() > MAX_USER_CONFIG_BYTES {
+        return Err("MCP user settings exceeded the safety bound.".into());
+    }
+    let mut contents = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(MAX_USER_CONFIG_BYTES + 1)
+                .read_to_end(&mut contents)
+        })
+        .map_err(|error| format!("Could not read MCP user settings: {error}"))?;
+    if contents.len() as u64 > MAX_USER_CONFIG_BYTES {
+        return Err("MCP user settings exceeded the safety bound.".into());
+    }
+    Ok(Some((metadata, contents)))
+}
+
+// Gemini CLI does not expose structured "mcp get" JSON.
+fn probe_gemini(managed: &ManagedCompanion) -> RegistrationProbe {
+    match user_settings_path(LocalMcpClientKind::Gemini).and_then(|path| read_user_settings(&path))
+    {
+        Ok(Some((_, contents))) => classify_gemini_settings(&contents, managed),
+        Ok(None) => RegistrationProbe::Absent,
+        Err(error) => RegistrationProbe::Error(error),
+    }
 }
 
 fn classify_gemini_settings(contents: &[u8], managed: &ManagedCompanion) -> RegistrationProbe {
-    let root: Value = match serde_json::from_slice(contents) {
-        Ok(value) => value,
+    match serde_json::from_slice(contents) {
+        Ok(root) => classify_json_registration(&root, LocalMcpClientKind::Gemini, managed),
         Err(_) => {
-            return RegistrationProbe::Error(
-                "Gemini CLI user settings contains invalid JSON.".into(),
-            )
+            RegistrationProbe::Error("Gemini CLI user settings contains invalid JSON.".into())
         }
-    };
+    }
+}
+
+fn classify_json_registration(
+    root: &Value,
+    kind: LocalMcpClientKind,
+    managed: &ManagedCompanion,
+) -> RegistrationProbe {
     let Some(servers) = root.get("mcpServers") else {
         return RegistrationProbe::Absent;
     };
     let Some(servers) = servers.as_object() else {
-        return RegistrationProbe::Error("Gemini CLI mcpServers must be a JSON object.".into());
+        return RegistrationProbe::Error(
+            "MCP user settings mcpServers must be a JSON object.".into(),
+        );
     };
     let Some(entry) = servers.get(SERVER_NAME) else {
         return RegistrationProbe::Absent;
     };
     let Some(entry) = entry.as_object() else {
         return RegistrationProbe::Conflict(
-            "The existing Gemini MCP registration is not a server object.".into(),
+            "The existing MCP registration is not a server object.".into(),
         );
     };
-    if entry.contains_key("url") || entry.contains_key("httpUrl") {
+    if entry.contains_key("url")
+        || entry.contains_key("httpUrl")
+        || entry
+            .get("type")
+            .is_some_and(|transport| transport.as_str() != Some("stdio"))
+    {
         return RegistrationProbe::Conflict(
-            "The existing Gemini entry is a remote MCP server, not the managed local companion."
-                .into(),
+            "The existing MCP entry does not use the managed local stdio companion.".into(),
         );
     }
     let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
-    let args = match entry.get("args") {
-        None => Vec::new(),
-        Some(Value::Array(values)) => {
-            let Some(items) = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
-                return RegistrationProbe::Conflict(
-                    "Gemini MCP server arguments must be strings.".into(),
-                );
-            };
-            items
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect::<Vec<String>>()
-        }
-        Some(_) => {
-            return RegistrationProbe::Conflict("Gemini MCP server arguments are invalid.".into())
+    let args = match entry.get("args").and_then(Value::as_array) {
+        Some(values) => values
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>(),
+        None => None,
+    };
+    classify_registration(command, args.as_deref().unwrap_or_default(), kind, managed)
+}
+
+fn repair_owned_registration(
+    config_path: &Path,
+    kind: LocalMcpClientKind,
+    managed: &ManagedCompanion,
+) -> Result<(), String> {
+    let (metadata, original) = read_user_settings(config_path)?
+        .ok_or("Could not find the MCP user settings to repair.")?;
+    let command = managed
+        .path
+        .to_str()
+        .ok_or("Managed MCP companion path is not valid UTF-8.")?;
+    let replacement = match kind {
+        LocalMcpClientKind::Codex => repair_codex_document(&original, managed, command)?,
+        LocalMcpClientKind::Claude | LocalMcpClientKind::Gemini => {
+            let mut root: Value = serde_json::from_slice(&original)
+                .map_err(|_| "MCP user settings contains invalid JSON.")?;
+            if !needs_owned_repair(classify_json_registration(&root, kind, managed))? {
+                return Ok(());
+            }
+            root["mcpServers"][SERVER_NAME]["command"] = Value::String(command.to_owned());
+            Some(
+                serde_json::to_vec_pretty(&root)
+                    .map_err(|_| "Could not serialize MCP user settings.")?,
+            )
         }
     };
-    classify_registration(command, &args, LocalMcpClientKind::Gemini, managed)
+    if let Some(replacement) = replacement {
+        write_user_settings(config_path, &metadata, &original, &replacement)?;
+    }
+    Ok(())
+}
+
+fn needs_owned_repair(probe: RegistrationProbe) -> Result<bool, String> {
+    match probe {
+        RegistrationProbe::OwnedStale => Ok(true),
+        RegistrationProbe::Exact => Ok(false),
+        RegistrationProbe::Error(error) | RegistrationProbe::Conflict(error) => Err(error),
+        RegistrationProbe::Absent => {
+            Err("No owned AtrisBridge entry was found in the MCP user settings.".into())
+        }
+    }
+}
+
+fn repair_codex_document(
+    original: &[u8],
+    managed: &ManagedCompanion,
+    command: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use toml_edit::{Document, Item};
+
+    let mut document = std::str::from_utf8(original)
+        .ok()
+        .and_then(|content| content.parse::<Document>().ok())
+        .ok_or("Codex MCP user settings contains invalid TOML.")?;
+    let registration = document
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut(SERVER_NAME))
+        .and_then(Item::as_table_like_mut)
+        .ok_or("No owned AtrisBridge entry was found in Codex MCP user settings.")?;
+    if registration.get("url").is_some() {
+        return Err("The existing Codex entry is not a local stdio AtrisBridge server.".into());
+    }
+    let old_command = registration
+        .get("command")
+        .and_then(Item::as_str)
+        .unwrap_or("");
+    let args = registration
+        .get("args")
+        .and_then(Item::as_array)
+        .and_then(|args| {
+            args.iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    if !needs_owned_repair(classify_registration(
+        old_command,
+        &args,
+        LocalMcpClientKind::Codex,
+        managed,
+    ))? {
+        return Ok(None);
+    }
+    let old_command = registration
+        .get_mut("command")
+        .and_then(Item::as_value_mut)
+        .ok_or("The existing Codex entry has no valid launcher.")?;
+    let mut replacement = toml_edit::Value::from(command);
+    *replacement.decor_mut() = old_command.decor().clone();
+    *old_command = replacement;
+    Ok(Some(document.to_string().into_bytes()))
+}
+
+fn write_user_settings(
+    path: &Path,
+    metadata: &Metadata,
+    original: &[u8],
+    replacement: &[u8],
+) -> Result<(), String> {
+    if metadata.permissions().readonly() {
+        return Err("MCP user settings is read-only.".into());
+    }
+    let directory = path
+        .parent()
+        .ok_or("MCP user settings has no parent directory.")?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| format!("Could not stage MCP user settings: {error}"))?;
+    preserve_settings_security(path, metadata, &staged)
+        .map_err(|error| format!("Could not preserve MCP user settings permissions: {error}"))?;
+    staged
+        .write_all(replacement)
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|error| format!("Could not stage MCP user settings: {error}"))?;
+    if !read_user_settings(path)?.is_some_and(|(_, contents)| contents == original) {
+        return Err("MCP user settings changed during repair. Retry the repair.".into());
+    }
+    staged
+        .persist(path)
+        .map_err(|error| format!("Could not replace MCP user settings: {}", error.error))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_settings_security(
+    _path: &Path,
+    metadata: &Metadata,
+    staged: &tempfile::NamedTempFile,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt};
+
+    let staged_metadata = staged.as_file().metadata()?;
+    if (staged_metadata.uid(), staged_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+        chown(staged.path(), Some(metadata.uid()), Some(metadata.gid()))?;
+    }
+    staged.as_file().set_permissions(metadata.permissions())
+}
+
+#[cfg(windows)]
+fn preserve_settings_security(
+    path: &Path,
+    _metadata: &Metadata,
+    staged: &tempfile::NamedTempFile,
+) -> std::io::Result<()> {
+    use std::{io, os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Security::{
+        GetFileSecurityW, GetSecurityDescriptorControl, SetFileSecurityW,
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let original = fs::canonicalize(path)?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let staged = fs::canonicalize(staged.path())?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let security =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut size = 0;
+    // The first call requests the required size. Both paths are null-terminated UTF-16.
+    unsafe { GetFileSecurityW(original.as_ptr(), security, ptr::null_mut(), 0, &mut size) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut descriptor = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    let descriptor = descriptor.as_mut_ptr().cast();
+    let mut control = 0;
+    let mut revision = 0;
+    // The aligned descriptor buffer has at least the requested size and lives through both calls.
+    unsafe {
+        if GetFileSecurityW(original.as_ptr(), security, descriptor, size, &mut size) == 0
+            || GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let inheritance = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        if SetFileSecurityW(staged.as_ptr(), security | inheritance, descriptor) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn classify_registration(
@@ -950,11 +1162,10 @@ fn read_bounded_text(path: &Path, max: usize) -> Result<(String, bool), String> 
     let metadata = fs::metadata(path)
         .map_err(|error| format!("Could not inspect MCP client output: {error}"))?;
     let truncated = metadata.len() > max as u64;
-    let mut file =
+    let file =
         File::open(path).map_err(|error| format!("Could not open MCP client output: {error}"))?;
     let mut buffer = Vec::with_capacity(max.min(metadata.len() as usize));
-    file.by_ref()
-        .take(max as u64)
+    file.take(max as u64)
         .read_to_end(&mut buffer)
         .map_err(|error| format!("Could not read MCP client output: {error}"))?;
     Ok((String::from_utf8_lossy(&buffer).into_owned(), truncated))
@@ -1164,6 +1375,114 @@ mod tests {
             classify_gemini_settings(b"{not-json", &managed),
             RegistrationProbe::Error(_)
         ));
+    }
+
+    #[test]
+    fn repairs_owned_json_launchers_without_dropping_user_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("managed");
+        let old = root.join("old").join(companion_file_name());
+        let managed = ManagedCompanion {
+            path: root.join("new").join(companion_file_name()),
+            root,
+        };
+        let config = temp.path().join("settings.json");
+
+        for kind in [LocalMcpClientKind::Gemini, LocalMcpClientKind::Claude] {
+            let fixture = serde_json::json!({
+                "mcpServers": {
+                    "atrisbridge": {
+                        "type": "stdio",
+                        "command": old,
+                        "args": ["--client", kind.companion_arg()],
+                        "trust": true,
+                        "env": {"PREFERENCE": "example"},
+                        "includeTools": ["workspace_list"]
+                    },
+                    "another_server": {"command": "other-cli"}
+                },
+                "userPreference": {"theme": "dark"}
+            });
+            fs::write(&config, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+            repair_owned_registration(&config, kind, &managed).unwrap();
+            let actual: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            let mut expected = fixture;
+            expected["mcpServers"]["atrisbridge"]["command"] =
+                Value::String(managed.path.to_str().unwrap().to_owned());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn repairs_codex_launcher_and_preserves_document_format() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("managed");
+        let old = root.join("old").join(companion_file_name());
+        let managed = ManagedCompanion {
+            path: root.join("new").join(companion_file_name()),
+            root,
+        };
+        let path = temp.path().join("config.toml");
+        let old = toml_edit::Value::from(old.to_str().unwrap()).to_string();
+        let current = toml_edit::Value::from(managed.path.to_str().unwrap()).to_string();
+        let fixture = format!(
+            "# Personal settings\n[mcp_servers.atrisbridge]\ncommand  =  {old} # launcher\nargs = ['--client', 'codex']\ndefault_tools_approval_mode = 'approve'\n\n[mcp_servers.other]\ncommand = 'other-cli'\n",
+        );
+        fs::write(&path, &fixture).unwrap();
+
+        repair_owned_registration(&path, LocalMcpClientKind::Codex, &managed).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            fixture.replacen(&old, &current, 1)
+        );
+    }
+
+    #[test]
+    fn repair_does_not_publish_over_a_concurrently_changed_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let original = br#"{"version": 1}"#;
+        let concurrent_edit = br#"{"version": 2}"#;
+        fs::write(&path, original).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        fs::write(&path, concurrent_edit).unwrap();
+
+        let error =
+            write_user_settings(&path, &metadata, original, br#"{"version": 3}"#).unwrap_err();
+
+        assert!(error.contains("settings changed during repair"));
+        assert_eq!(fs::read(&path).unwrap(), concurrent_edit);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_windows_replacement_preserves_the_previous_configuration() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let original = br#"{"version": 1}"#;
+        fs::write(&path, original).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        // A reader that permits sharing reads, but disallows deletion or replacement.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+
+        let error =
+            write_user_settings(&path, &metadata, original, br#"{"version": 2}"#).unwrap_err();
+
+        drop(reader);
+        assert!(
+            error.contains("Could not replace MCP user settings"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf, time::Duration};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use tauri::{AppHandle, Manager};
 
 use crate::models::Workspace;
@@ -31,6 +31,21 @@ pub fn open_database(app: &AppHandle) -> Result<Connection, String> {
         .map_err(|error| format!("Could not migrate AtrisBridge database: {error}"))?;
     migrate_legacy_workspaces(app, &mut connection)?;
 
+    Ok(connection)
+}
+
+pub(crate) fn open_read_only_database(app: &AppHandle) -> Result<Connection, String> {
+    let database_path = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not resolve app data directory: {error}"))?
+        .join(DATABASE_FILE);
+    let connection =
+        Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("Could not open AtrisBridge database for reading: {error}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("Could not configure database busy timeout: {error}"))?;
     Ok(connection)
 }
 

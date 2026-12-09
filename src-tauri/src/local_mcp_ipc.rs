@@ -204,7 +204,13 @@ fn handle_connection(
         Err(error) => write_error(
             &mut stream,
             request_id,
-            "authority_error",
+            if error.starts_with("Invalid local MCP IPC parameters:")
+                || error == "Local MCP IPC method does not accept parameters."
+            {
+                "invalid_arguments"
+            } else {
+                mcp_dispatch::classify_tool_error(&error).code()
+            },
             redact_local_paths(app, &error),
         ),
     }

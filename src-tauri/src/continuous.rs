@@ -14,13 +14,13 @@ use chrono::{DateTime, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     commands,
-    database::open_database,
+    database::{open_database, open_read_only_database},
     encryption,
-    models::{RemoteInventoryReport, ScanReport, SyncMode},
+    models::{RemoteInventoryReport, ScanReport, SyncMode, Workspace, WorkspaceRemoteBinding},
     provider_sessions::ProviderSessionStore,
     provider_storage, restore, scanner,
     storage::{find_workspace, get_journal_summary, record_scan},
@@ -58,6 +58,39 @@ pub struct ContinuousSyncStatus {
     pub consecutive_failures: u64,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContinuousSyncStatus {
+    pub workspace_name: String,
+    pub last_decision: Option<String>,
+    #[serde(flatten)]
+    pub status: ContinuousSyncStatus,
+}
+
+pub(crate) struct ReconciledInventory<'a> {
+    local: &'a ScanReport,
+    remote: &'a RemoteInventoryReport,
+}
+
+impl ReconciledInventory<'_> {
+    pub(crate) fn validate(
+        &self,
+        workspace: &Workspace,
+        binding: &WorkspaceRemoteBinding,
+    ) -> Result<(), String> {
+        if self.local.workspace_id != workspace.id
+            || self.remote.workspace_id != workspace.id
+            || workspace.last_scan_at.as_deref() != Some(self.local.scanned_at.as_str())
+            || binding.last_inventory_at.as_deref() != Some(self.remote.scanned_at.as_str())
+            || binding.provider_id != self.remote.provider_id
+            || binding.remote_path != self.remote.remote_path
+        {
+            return Err("Continuous planning inventory no longer matches the workspace.".into());
+        }
+        ensure_scan_is_complete(self.local)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoredContinuousSettings {
     workspace_id: String,
@@ -80,6 +113,7 @@ struct StoredContinuousSettings {
 struct PendingCycle {
     due: Instant,
     reason: String,
+    last_local_event: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +128,7 @@ enum SchedulerMessage {
         workspace_id: String,
         reason: String,
         delay: Duration,
-        record_event: bool,
+        local_event: Option<DateTime<Utc>>,
     },
     Finished {
         workspace_id: String,
@@ -167,15 +201,31 @@ impl ContinuousSyncManager {
         let sender = self.sender.clone();
         let callback_workspace_id = workspace_id.to_string();
         let callback_root = root.clone();
+        let ignore_path = root.join(".atrisbridgeignore");
+        let mut ignore_matcher = scanner::SyncIgnoreMatcher::new(&root).ok();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<Event>| match result {
                 Ok(event) => {
-                    if event_is_relevant(&callback_root, &event) {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let ignore_changed = event.need_rescan()
+                        || event.paths.is_empty()
+                        || event
+                            .paths
+                            .iter()
+                            .any(|path| path == &ignore_path || path == &callback_root);
+                    if ignore_changed {
+                        ignore_matcher = scanner::SyncIgnoreMatcher::new(&callback_root).ok();
+                    }
+                    if ignore_changed
+                        || event_is_relevant(&callback_root, &event, ignore_matcher.as_ref())
+                    {
                         let _ = sender.send(SchedulerMessage::Dirty {
                             workspace_id: callback_workspace_id.clone(),
                             reason: "local_change".into(),
                             delay: LOCAL_DEBOUNCE,
-                            record_event: true,
+                            local_event: Some(Utc::now()),
                         });
                     }
                 }
@@ -215,7 +265,7 @@ impl ContinuousSyncManager {
                 workspace_id: workspace_id.to_string(),
                 reason: reason.to_string(),
                 delay,
-                record_event: false,
+                local_event: None,
             })
             .map_err(|_| "Continuous scheduler is unavailable.".to_string())
     }
@@ -265,15 +315,99 @@ pub fn initialize(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn emit_status_changed(app: &AppHandle) {
+    let _ = app.emit("continuous-sync-status-changed", ());
+}
+
 #[tauri::command]
-pub fn continuous_sync_status(
+pub async fn continuous_sync_status(
     app: AppHandle,
     id: String,
-    manager: State<'_, ContinuousSyncManager>,
 ) -> Result<ContinuousSyncStatus, String> {
-    find_workspace(&app, &id)?;
-    let stored = ensure_settings_row(&app, &id)?;
-    Ok(public_status(stored, manager.is_watching(&id)))
+    tauri::async_runtime::spawn_blocking(move || {
+        read_statuses(&app, Some(&id))?
+            .pop()
+            .map(|row| row.status)
+            .ok_or_else(|| "Workspace was not found.".to_string())
+    })
+    .await
+    .map_err(|error| format!("Watch status worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn list_continuous_sync_statuses(
+    app: AppHandle,
+) -> Result<Vec<WorkspaceContinuousSyncStatus>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_statuses(&app, None))
+        .await
+        .map_err(|error| format!("Watch status worker failed: {error}"))?
+}
+
+fn read_statuses(
+    app: &AppHandle,
+    workspace_id: Option<&str>,
+) -> Result<Vec<WorkspaceContinuousSyncStatus>, String> {
+    let connection = open_read_only_database(app)?;
+    let mut statuses = read_statuses_with_connection(&connection, workspace_id)?;
+    let manager = app.state::<ContinuousSyncManager>();
+    let watchers = manager
+        .watchers
+        .lock()
+        .map_err(|_| "Continuous watcher lock is poisoned.".to_string())?;
+    for row in &mut statuses {
+        row.status.runtime_active = watchers.contains_key(&row.status.workspace_id);
+    }
+    Ok(statuses)
+}
+
+fn read_statuses_with_connection(
+    connection: &Connection,
+    workspace_id: Option<&str>,
+) -> Result<Vec<WorkspaceContinuousSyncStatus>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT w.id, COALESCE(s.enabled, 0), COALESCE(s.auto_apply_safe, 0),
+                    COALESCE(s.remote_poll_seconds, ?2), COALESCE(s.state, 'disabled'),
+                    s.last_reason, s.last_event_at, s.last_cycle_started_at,
+                    s.last_cycle_completed_at, s.last_success_at, s.last_message,
+                    COALESCE(s.consecutive_failures, 0), w.name, s.last_decision
+             FROM workspaces w LEFT JOIN continuous_sync_settings s ON s.workspace_id = w.id
+             WHERE ?1 IS NULL OR w.id = ?1 ORDER BY w.created_at, w.id",
+        )
+        .map_err(|error| format!("Could not prepare watch status query: {error}"))?;
+    let rows = statement
+        .query_map(
+            params![workspace_id, DEFAULT_REMOTE_POLL_SECONDS as i64],
+            |row| {
+                Ok(WorkspaceContinuousSyncStatus {
+                    workspace_name: row.get(12)?,
+                    last_decision: row.get(13)?,
+                    status: ContinuousSyncStatus {
+                        workspace_id: row.get(0)?,
+                        enabled: row.get(1)?,
+                        runtime_active: false,
+                        auto_apply_safe: row.get(2)?,
+                        remote_poll_seconds: nonnegative_counter(row, 3)?,
+                        state: row.get(4)?,
+                        last_reason: row.get(5)?,
+                        last_event_at: row.get(6)?,
+                        last_cycle_started_at: row.get(7)?,
+                        last_cycle_completed_at: row.get(8)?,
+                        last_success_at: row.get(9)?,
+                        last_message: row.get(10)?,
+                        consecutive_failures: nonnegative_counter(row, 11)?,
+                    },
+                })
+            },
+        )
+        .map_err(|error| format!("Could not query watch statuses: {error}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| format!("Could not read watch statuses: {error}"))
+}
+
+fn nonnegative_counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(column)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
 #[tauri::command]
@@ -333,6 +467,7 @@ pub fn set_continuous_sync_enabled(
     if enabled {
         if let Err(error) = manager.start_workspace(&app, &id) {
             set_enabled_flag(&app, &id, false)?;
+            emit_status_changed(&app);
             return Err(error);
         }
         manager.schedule(&id, "enabled", Duration::from_millis(350))?;
@@ -340,6 +475,7 @@ pub fn set_continuous_sync_enabled(
         manager.stop_workspace(&id)?;
         set_disabled_state(&app, &id)?;
     }
+    emit_status_changed(&app);
 
     let stored = ensure_settings_row(&app, &id)?;
     Ok(public_status(stored, manager.is_watching(&id)))
@@ -378,6 +514,7 @@ pub fn update_continuous_sync_settings(
             ],
         )
         .map_err(|error| format!("Could not update continuous sync settings: {error}"))?;
+    emit_status_changed(&app);
     let stored = ensure_settings_row(&app, &id)?;
     if stored.enabled {
         manager.schedule(&id, "settings_changed", Duration::ZERO)?;
@@ -397,7 +534,7 @@ pub fn run_continuous_sync_now(
             "Enable watch mode before requesting an automatic reconciliation cycle.".into(),
         );
     }
-    mark_debouncing(&app, &id, "manual", false)?;
+    mark_debouncing(&app, &id, "manual", None)?;
     manager.schedule(&id, "manual", Duration::ZERO)?;
     let stored = ensure_settings_row(&app, &id)?;
     Ok(public_status(stored, manager.is_watching(&id)))
@@ -432,20 +569,25 @@ fn scheduler_loop(
                     workspace_id,
                     reason,
                     delay,
-                    record_event,
+                    local_event,
                 } => {
-                    if let Ok(true) = is_enabled(&app, &workspace_id) {
-                        let _ = mark_debouncing(&app, &workspace_id, &reason, record_event);
-                        let due = Instant::now() + delay;
-                        pending
-                            .entry(workspace_id)
-                            .and_modify(|entry| {
-                                if due > entry.due {
-                                    entry.due = due;
-                                }
-                                entry.reason = reason.clone();
-                            })
-                            .or_insert(PendingCycle { due, reason });
+                    let due = Instant::now() + delay;
+                    if let Some(entry) = pending.get_mut(&workspace_id) {
+                        entry.due = entry.due.max(due);
+                        entry.reason = reason;
+                        if local_event.is_some() {
+                            entry.last_local_event = local_event;
+                        }
+                    } else if matches!(is_enabled(&app, &workspace_id), Ok(true)) {
+                        let _ = mark_debouncing(&app, &workspace_id, &reason, local_event.as_ref());
+                        pending.insert(
+                            workspace_id,
+                            PendingCycle {
+                                due,
+                                reason,
+                                last_local_event: None,
+                            },
+                        );
                     }
                 }
                 SchedulerMessage::Finished {
@@ -466,6 +608,7 @@ fn scheduler_loop(
                                 .or_insert(PendingCycle {
                                     due,
                                     reason: retry.reason,
+                                    last_local_event: None,
                                 });
                         }
                     }
@@ -494,6 +637,7 @@ fn scheduler_loop(
                             PendingCycle {
                                 due: Instant::now(),
                                 reason: "remote_poll".into(),
+                                last_local_event: None,
                             },
                         );
                     }
@@ -505,14 +649,20 @@ fn scheduler_loop(
         let ready = pending
             .iter()
             .filter(|(workspace_id, cycle)| cycle.due <= now && !in_flight.contains(*workspace_id))
-            .map(|(workspace_id, cycle)| (workspace_id.clone(), cycle.reason.clone()))
+            .map(|(workspace_id, _)| workspace_id.clone())
             .collect::<Vec<_>>();
 
-        for (workspace_id, reason) in ready {
-            pending.remove(&workspace_id);
+        for workspace_id in ready {
+            let Some(cycle) = pending.remove(&workspace_id) else {
+                continue;
+            };
             if !matches!(is_enabled(&app, &workspace_id), Ok(true)) {
                 continue;
             }
+            if let Some(last_local_event) = cycle.last_local_event.as_ref() {
+                let _ = mark_debouncing(&app, &workspace_id, &cycle.reason, Some(last_local_event));
+            }
+            let reason = cycle.reason;
             in_flight.insert(workspace_id.clone());
             let cycle_app = app.clone();
             let completion_sender = sender.clone();
@@ -599,10 +749,14 @@ async fn run_cycle_inner(
         });
     }
 
-    strict_refresh_local_inventory(app, workspace_id).await?;
+    let local = strict_refresh_local_inventory(app, workspace_id).await?;
     let sessions = app.state::<ProviderSessionStore>();
-    let _remote: RemoteInventoryReport =
+    let remote =
         commands::scan_remote_inventory(app.clone(), workspace_id.to_string(), sessions).await?;
+    let inventory = ReconciledInventory {
+        local: &local,
+        remote: &remote,
+    };
     let summary = get_journal_summary(app, workspace_id)?;
     let signature = changed_evidence_signature(app, workspace_id)?;
 
@@ -648,13 +802,34 @@ async fn run_cycle_inner(
     let workspace = find_workspace(app, workspace_id)?;
     match workspace.sync_mode {
         SyncMode::Backup => {
-            run_backup_cycle(app, workspace_id, previous.auto_apply_safe, signature).await
+            run_backup_cycle(
+                app,
+                workspace_id,
+                previous.auto_apply_safe,
+                signature,
+                &inventory,
+            )
+            .await
         }
         SyncMode::Pull => {
-            run_restore_cycle(app, workspace_id, previous.auto_apply_safe, signature).await
+            run_restore_cycle(
+                app,
+                workspace_id,
+                previous.auto_apply_safe,
+                signature,
+                &inventory,
+            )
+            .await
         }
         SyncMode::TwoWay => {
-            run_two_way_cycle(app, workspace_id, previous.auto_apply_safe, signature).await
+            run_two_way_cycle(
+                app,
+                workspace_id,
+                previous.auto_apply_safe,
+                signature,
+                &inventory,
+            )
+            .await
         }
     }
 }
@@ -664,11 +839,16 @@ async fn run_backup_cycle(
     workspace_id: &str,
     auto_apply_safe: bool,
     signature: Option<String>,
+    inventory: &ReconciledInventory<'_>,
 ) -> Result<CycleOutcome, String> {
     let sessions = app.state::<ProviderSessionStore>();
-    let plan =
-        commands::prepare_backup_plan(app.clone(), workspace_id.to_string(), sessions).await?;
-    ensure_plan_scan_is_complete(app, workspace_id, &plan.local_scan_at)?;
+    let plan = commands::prepare_backup_plan_with_inventory(
+        app.clone(),
+        workspace_id.to_string(),
+        sessions,
+        Some(inventory),
+    )
+    .await?;
     match backup_policy(plan.upload_count, plan.blocked_count, auto_apply_safe) {
         AutomaticPolicy::Idle(message) => Ok(CycleOutcome {
             state: "idle",
@@ -726,11 +906,16 @@ async fn run_restore_cycle(
     workspace_id: &str,
     auto_apply_safe: bool,
     signature: Option<String>,
+    inventory: &ReconciledInventory<'_>,
 ) -> Result<CycleOutcome, String> {
     let sessions = app.state::<ProviderSessionStore>();
-    let plan =
-        restore::prepare_restore_plan(app.clone(), workspace_id.to_string(), sessions).await?;
-    ensure_plan_scan_is_complete(app, workspace_id, &plan.local_scan_at)?;
+    let plan = restore::prepare_restore_plan_with_inventory(
+        app.clone(),
+        workspace_id.to_string(),
+        sessions,
+        Some(inventory),
+    )
+    .await?;
     match restore_policy(plan.restore_count, plan.blocked_count, auto_apply_safe) {
         AutomaticPolicy::Idle(message) => Ok(CycleOutcome {
             state: "idle",
@@ -788,10 +973,16 @@ async fn run_two_way_cycle(
     workspace_id: &str,
     auto_apply_safe: bool,
     signature: Option<String>,
+    inventory: &ReconciledInventory<'_>,
 ) -> Result<CycleOutcome, String> {
     let sessions = app.state::<ProviderSessionStore>();
-    let plan = sync::prepare_sync_plan(app.clone(), workspace_id.to_string(), sessions).await?;
-    ensure_plan_scan_is_complete(app, workspace_id, &plan.local_scan_at)?;
+    let plan = sync::prepare_sync_plan_with_inventory(
+        app.clone(),
+        workspace_id.to_string(),
+        sessions,
+        Some(inventory),
+    )
+    .await?;
     match two_way_policy(
         plan.upload_count,
         plan.download_count,
@@ -934,12 +1125,15 @@ async fn strict_refresh_local_inventory(
     let workspace = find_workspace(app, workspace_id)?;
     let root = PathBuf::from(workspace.local_path);
     let id = workspace_id.to_string();
-    let outcome = tauri::async_runtime::spawn_blocking(move || scanner::scan(&id, &root))
-        .await
-        .map_err(|error| format!("Continuous local scan worker failed: {error}"))??;
-    ensure_scan_is_complete(&outcome.report)?;
-    record_scan(app, &outcome.report, &outcome.inventory)?;
-    Ok(outcome.report)
+    let scan_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = scanner::scan(&id, &root)?;
+        ensure_scan_is_complete(&outcome.report)?;
+        record_scan(&scan_app, &outcome.report, &outcome.inventory)?;
+        Ok(outcome.report)
+    })
+    .await
+    .map_err(|error| format!("Continuous local scan worker failed: {error}"))?
 }
 
 pub(crate) fn ensure_scan_is_complete(report: &ScanReport) -> Result<(), String> {
@@ -950,38 +1144,6 @@ pub(crate) fn ensure_scan_is_complete(report: &ScanReport) -> Result<(), String>
         "Local inventory is incomplete ({} warning{}). AtrisBridge will not plan synchronization from uncertain filesystem evidence. Resolve the scan warnings and retry.",
         report.warnings.len(),
         if report.warnings.len() == 1 { "" } else { "s" }
-    ))
-}
-
-fn ensure_plan_scan_is_complete(
-    app: &AppHandle,
-    workspace_id: &str,
-    scanned_at: &str,
-) -> Result<(), String> {
-    let connection = open_database(app)?;
-    let warnings_json = connection
-        .query_row(
-            "SELECT warnings_json FROM scan_runs
-             WHERE workspace_id = ?1 AND scanned_at = ?2
-             ORDER BY id DESC LIMIT 1",
-            params![workspace_id, scanned_at],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| format!("Could not inspect planner scan evidence: {error}"))?
-        .ok_or_else(|| {
-            "The planner local scan journal is missing. Automatic execution was blocked."
-                .to_string()
-        })?;
-    let warnings: Vec<String> = serde_json::from_str(&warnings_json)
-        .map_err(|error| format!("Planner scan warning evidence is invalid: {error}"))?;
-    if warnings.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "The planner local scan completed with {} warning{}. Automatic execution was blocked because local evidence is incomplete.",
-        warnings.len(),
-        if warnings.len() == 1 { "" } else { "s" }
     ))
 }
 
@@ -1052,10 +1214,11 @@ fn changed_evidence_signature(
     Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
-fn event_is_relevant(root: &Path, event: &Event) -> bool {
-    if matches!(event.kind, EventKind::Access(_)) {
-        return false;
-    }
+fn event_is_relevant(
+    root: &Path,
+    event: &Event,
+    matcher: Option<&scanner::SyncIgnoreMatcher>,
+) -> bool {
     if event.paths.is_empty() {
         return true;
     }
@@ -1071,10 +1234,10 @@ fn event_is_relevant(root: &Path, event: &Event) -> bool {
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        match scanner::is_path_ignored_for_sync(root, &relative) {
-            Ok(ignored) => !ignored,
-            Err(_) => true,
-        }
+        !matches!(
+            matcher.map(|matcher| matcher.is_ignored(&relative)),
+            Some(Ok(true))
+        )
     })
 }
 
@@ -1277,9 +1440,8 @@ fn mark_debouncing(
     app: &AppHandle,
     workspace_id: &str,
     reason: &str,
-    record_event: bool,
+    local_event: Option<&DateTime<Utc>>,
 ) -> Result<(), String> {
-    ensure_settings_row(app, workspace_id)?;
     let connection = open_continuous_database(app)?;
     let now = Utc::now().to_rfc3339();
     connection
@@ -1287,16 +1449,17 @@ fn mark_debouncing(
             "UPDATE continuous_sync_settings
              SET state = CASE WHEN state = 'running' THEN state ELSE 'debouncing' END,
                  last_reason = ?1,
-                 last_event_at = CASE WHEN ?2 = 1 THEN ?3 ELSE last_event_at END,
+                 last_event_at = COALESCE(?2, last_event_at),
                  last_message = CASE
                     WHEN state = 'running' THEN last_message
                     ELSE 'Change detected. Waiting for the workspace to settle before reconciliation.'
                  END,
                  updated_at = ?3
              WHERE workspace_id = ?4 AND enabled = 1",
-            params![reason, if record_event { 1 } else { 0 }, now, workspace_id],
+            params![reason, local_event.map(DateTime::to_rfc3339), now, workspace_id],
         )
         .map_err(|error| format!("Could not record continuous dirty signal: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1314,6 +1477,7 @@ fn mark_cycle_running(app: &AppHandle, workspace_id: &str, reason: &str) -> Resu
             params![reason, now, workspace_id],
         )
         .map_err(|error| format!("Could not start continuous cycle journal: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1341,6 +1505,7 @@ fn record_cycle_deferred(
             ],
         )
         .map_err(|error| format!("Could not record deferred continuous cycle: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1377,6 +1542,7 @@ fn record_cycle_outcome(
             ],
         )
         .map_err(|error| format!("Could not finish continuous cycle journal: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1400,6 +1566,7 @@ fn record_cycle_error(
             params![reason, now, truncate_message(message), workspace_id],
         )
         .map_err(|error| format!("Could not record continuous cycle failure: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1417,6 +1584,7 @@ fn record_runtime_error(app: &AppHandle, workspace_id: &str, message: &str) -> R
             params![truncate_message(message), Utc::now().to_rfc3339(), workspace_id],
         )
         .map_err(|error| format!("Could not record watcher runtime error: {error}"))?;
+    emit_status_changed(app);
     Ok(())
 }
 
@@ -1519,6 +1687,40 @@ fn from_i64(value: i64, label: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_watch_status_reads_existing_and_default_settings_without_writing() {
+        let mut connection = Connection::open_in_memory().expect("test database");
+        crate::database::migrate_schema(&mut connection).expect("workspace schema");
+        ensure_schema(&connection).expect("watch schema");
+        connection
+            .execute_batch(
+                "INSERT INTO workspaces (id, name, local_path, sync_mode, created_at)
+                 VALUES ('a', 'Default', '/default', 'backup', '1'),
+                        ('b', 'Configured', '/configured', 'backup', '2');
+                 INSERT INTO continuous_sync_settings
+                   (workspace_id, enabled, remote_poll_seconds, state, created_at, updated_at)
+                 VALUES ('b', 1, 90, 'idle', '2', '2');
+                 PRAGMA query_only = ON;",
+            )
+            .expect("status fixtures");
+
+        let rows = read_statuses_with_connection(&connection, None).expect("batch status");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].workspace_name, "Default");
+        assert!(!rows[0].status.enabled);
+        assert_eq!(rows[0].status.state, "disabled");
+        assert_eq!(
+            rows[0].status.remote_poll_seconds,
+            DEFAULT_REMOTE_POLL_SECONDS
+        );
+        assert_eq!(rows[1].workspace_name, "Configured");
+        assert!(rows[1].status.enabled);
+        assert_eq!(rows[1].status.remote_poll_seconds, 90);
+        let single = read_statuses_with_connection(&connection, Some("b")).expect("one status");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].status.workspace_id, "b");
+    }
 
     #[test]
     fn two_way_never_auto_applies_deletions_or_conflicts() {

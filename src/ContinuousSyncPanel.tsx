@@ -10,11 +10,11 @@ import {
   Waves,
 } from "lucide-react";
 import {
-  getContinuousSyncStatus,
   runContinuousSyncNow,
   setContinuousSyncEnabled,
   updateContinuousSyncSettings,
 } from "./lib/bridge";
+import { refreshContinuousStatuses, useContinuousSyncStatuses } from "./lib/continuous-status";
 import type { ContinuousSyncStatus } from "./types";
 import "./continuous.css";
 
@@ -61,35 +61,25 @@ export default function ContinuousSyncPanel({
   onChanged,
   onError,
 }: ContinuousSyncPanelProps) {
-  const [status, setStatus] = useState<ContinuousSyncStatus | null>(null);
+  const { rows, error } = useContinuousSyncStatuses();
+  const [optimistic, setOptimistic] = useState<ContinuousSyncStatus | null>(null);
   const [busy, setBusy] = useState<"toggle" | "settings" | "run" | null>(null);
+  const liveStatus = rows.find((row) => row.workspaceId === workspaceId) ?? null;
+  const status = optimistic?.workspaceId === workspaceId ? optimistic : liveStatus;
 
   useEffect(() => {
-    let cancelled = false;
+    if (status) onStatusChange(status);
+  }, [status, onStatusChange]);
 
-    async function load() {
-      try {
-        const next = await getContinuousSyncStatus(workspaceId);
-        if (!cancelled) accept(next);
-      } catch (error) {
-        if (!cancelled) onError(String(error));
-      }
-    }
-
-    void load();
-    const timer = window.setInterval(() => {
-      void load();
-    }, 2500);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [workspaceId]);
+  useEffect(() => {
+    if (error) onError(error);
+  }, [error, workspaceId]);
 
   function accept(next: ContinuousSyncStatus) {
-    setStatus(next);
-    onStatusChange(next);
+    setOptimistic(next);
+    void refreshContinuousStatuses().then(() => {
+      setOptimistic((current) => current === next ? null : current);
+    });
   }
 
   async function handleToggle() {

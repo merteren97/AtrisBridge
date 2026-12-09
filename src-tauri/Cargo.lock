@@ -281,9 +281,12 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "toml_edit 0.20.2",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

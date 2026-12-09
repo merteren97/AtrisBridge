@@ -1,3 +1,4 @@
+import { remoteMcpGrants, useRemoteMcpGrants } from "./lib/remote-mcp-grant-store";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
@@ -24,8 +25,7 @@ import type {
 import {
   listAiPermissions,
   listLocalMcpClients,
-  listRemoteMcpClients,
-  setAiPermission,
+  applyAiPermissionPreset,
 } from "./lib/ai-gateway";
 import type { Workspace } from "./types";
 import "./ai-policy-presets.css";
@@ -177,9 +177,21 @@ function recordsMatchRules(
   return CAPABILITIES.every((capability) => byCapability.get(capability.id)?.rule === rules[capability.id]);
 }
 
+function remoteGrantLabel(client: RemoteMcpClientRecord) {
+  return `${client.principal.slice(-8)} · ${client.displayName}`;
+}
+
+function remoteGrantDetail(client: RemoteMcpClientRecord) {
+  const routing = client.activeOnThisDevice ? "This device" : "Routed elsewhere";
+  const activity = client.observed && client.lastSeenAt
+    ? `Last tool request: ${new Date(client.lastSeenAt).toLocaleString()}`
+    : "No tool requests observed.";
+  return `${routing} · ${activity}`;
+}
+
 export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPresetPanelProps) {
   const [localClients, setLocalClients] = useState<LocalMcpClientStatus[]>([]);
-  const [remoteClients, setRemoteClients] = useState<RemoteMcpClientRecord[]>([]);
+  const { clients: remoteClients } = useRemoteMcpGrants();
   const [principal, setPrincipal] = useState("");
   const [workspaceIds, setWorkspaceIds] = useState<string[]>(workspaces[0] ? [workspaces[0].id] : []);
   const [busy, setBusy] = useState<PolicyPreset | "custom" | "refresh" | null>(null);
@@ -190,6 +202,8 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
   const [customizing, setCustomizing] = useState(false);
   const [customRules, setCustomRules] = useState<Record<string, AiPermissionRule>>({});
   const hydratedPrincipalRef = useRef("");
+  const activePrincipal = useRef(principal);
+  activePrincipal.current = principal;
 
   const clients = useMemo<PolicyClient[]>(() => [
     ...remoteClients.map((client) => ({ principal: client.principal, label: client.displayName, transport: "remote" as const })),
@@ -198,6 +212,7 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
 
   const workspaceKey = useMemo(() => workspaces.map((workspace) => workspace.id).join("|"), [workspaces]);
   const selectedClient = clients.find((client) => client.principal === principal) ?? null;
+  const selectedGrant = remoteClients.find((client) => client.principal === principal);
   const selectedWorkspaces = workspaces.filter((workspace) => workspaceIds.includes(workspace.id));
   const selectedPresetInfo = PRESETS.find((preset) => preset.id === selectedPreset) ?? null;
   const detailRules: Record<string, AiPermissionRule> = selectedPreset ? rulesForPreset(selectedPreset) : {};
@@ -241,6 +256,7 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
 
   useEffect(() => {
     if (!principal || workspaces.length === 0) {
+      setPermissionLoading(false);
       setPermissionSnapshots({});
       return;
     }
@@ -286,17 +302,16 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
   async function refreshClients() {
     try {
       setBusy("refresh");
-      const [local, remote] = await Promise.all([listLocalMcpClients(), listRemoteMcpClients()]);
-      setLocalClients(local);
-      setRemoteClients(remote);
+      const [, remote] = await Promise.all([
+        listLocalMcpClients().then(setLocalClients),
+        remoteMcpGrants.refresh(),
+      ]);
+      if (remote.error) onError(remote.error);
       if (principal && workspaces.length > 0) {
         const snapshots = await loadPermissionSnapshots(principal);
-        setPermissionSnapshots(snapshots);
+        if (activePrincipal.current === principal) setPermissionSnapshots(snapshots);
       }
     } catch (error) {
-      // A failed grant refresh is not proof that previous OAuth clients remain
-      // authorized. Hide stale remote principals from the policy selector.
-      setRemoteClients([]);
       onError(String(error));
     } finally {
       setBusy(null);
@@ -364,25 +379,15 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
 
     try {
       setBusy(busyState);
-      for (const workspace of selectedWorkspaces) {
-        for (const capability of CAPABILITIES) {
-          await setAiPermission(
-            workspace.id,
-            selectedClient.principal,
-            capability.id,
-            rules[capability.id] ?? "ask",
-          );
-        }
+      const snapshots = await applyAiPermissionPreset(
+        selectedWorkspaces.map((workspace) => workspace.id),
+        selectedClient.principal,
+        Object.fromEntries(CAPABILITIES.map(({ id }) => [id, rules[id] ?? "ask"])),
+      );
+      if (activePrincipal.current === selectedClient.principal) {
+        setPermissionSnapshots((current) => ({ ...current, ...snapshots }));
+        setLastApplied(busyState);
       }
-
-      const snapshots = await loadPermissionSnapshots(selectedClient.principal);
-      for (const workspace of selectedWorkspaces) {
-        if (!recordsMatchRules(snapshots[workspace.id], rules)) {
-          throw new Error(`AtrisBridge could not verify the saved AI permission policy for '${workspace.name}'.`);
-        }
-      }
-      setPermissionSnapshots(snapshots);
-      setLastApplied(busyState);
     } catch (error) {
       onError(String(error));
     } finally {
@@ -420,7 +425,7 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
               <optgroup label="Remote">
                 {remoteClients.length === 0
                   ? <option value="" disabled>Remote MCP — connect with OAuth to configure</option>
-                  : remoteClients.map((client) => <option key={client.principal} value={client.principal}>{client.displayName}</option>)}
+                  : remoteClients.map((client) => <option key={client.principal} value={client.principal}>{remoteGrantLabel(client)}</option>)}
               </optgroup>
               {localClients.length > 0 && (
                 <optgroup label="Local">
@@ -433,9 +438,9 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
           <small className="ai-client-discovery-note">
             {permissionLoading
               ? "Loading saved workspace permissions..."
-              : remoteClients.length > 0
-                ? "Remote OAuth identity discovered from AtrisHub; saved AtrisBridge workspace rules are loaded locally."
-                : "A secure remote client principal is created only after OAuth authorization."}
+              : selectedGrant
+                ? remoteGrantDetail(selectedGrant)
+                : "Workspace permissions are saved on this device."}
           </small>
         </label>
 
@@ -493,7 +498,7 @@ export default function AiPolicyPresetPanel({ workspaces, onError }: AiPolicyPre
             <div>
               <span className="section-kicker">{customizing ? "Custom policy" : `${selectedPresetInfo.title} details`}</span>
               <h4>{customizing ? `Customize from ${selectedPresetInfo.title}` : `Review ${selectedPresetInfo.title}`}</h4>
-              <p>{customizing ? "Change any capability before applying. These rules will be written to every selected workspace for this exact client principal." : "Nothing changes until you press Apply. Saved rules are read back after applying and the operation is treated as failed if verification does not match."}</p>
+              <p>{customizing ? "Change any capability before applying. These rules will be written to every selected workspace for this exact client principal." : "Apply saves the rules together and shows the updated policy for the selected workspaces."}</p>
             </div>
             <div className="ai-policy-rule-summary" aria-label="Policy rule summary">
               <span className="allow">{ruleCounts.allow} Allow</span>

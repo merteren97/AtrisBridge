@@ -4,7 +4,9 @@ use chrono::Utc;
 use tauri::{AppHandle, State};
 
 use crate::{
-    backup, encryption,
+    backup,
+    continuous::ReconciledInventory,
+    encryption,
     models::{
         BackupExecutionReport, BackupPlan, JournalSummary, ProviderConnection, RcloneStatus,
         RemoteFileObservation, RemoteInventoryReport, ScanReport, SyncMode, Workspace,
@@ -24,7 +26,9 @@ pub fn list_workspaces(app: AppHandle) -> Result<Vec<Workspace>, String> {
 
 #[tauri::command]
 pub fn add_workspace(app: AppHandle, name: String, path: String) -> Result<Workspace, String> {
-    workspace_service::add(&app, name, path)
+    let workspace = workspace_service::add(&app, name, path)?;
+    crate::continuous::emit_status_changed(&app);
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -43,8 +47,10 @@ pub fn initialize_ignore_file(app: AppHandle, id: String) -> Result<bool, String
 }
 
 #[tauri::command]
-pub fn journal_summary(app: AppHandle, id: String) -> Result<JournalSummary, String> {
-    get_journal_summary(&app, &id)
+pub async fn journal_summary(app: AppHandle, id: String) -> Result<JournalSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || get_journal_summary(&app, &id))
+        .await
+        .map_err(|error| format!("Workspace journal worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -53,8 +59,10 @@ pub fn journal_summaries(app: AppHandle) -> Result<Vec<JournalSummary>, String> 
 }
 
 #[tauri::command]
-pub fn rclone_runtime_status(app: AppHandle) -> RcloneStatus {
-    rclone::status(&app)
+pub async fn rclone_runtime_status(app: AppHandle) -> Result<RcloneStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || rclone::status(&app))
+        .await
+        .map_err(|error| format!("Rclone status worker failed: {error}"))
 }
 
 #[tauri::command]
@@ -164,6 +172,15 @@ pub async fn prepare_backup_plan(
     id: String,
     sessions: State<'_, ProviderSessionStore>,
 ) -> Result<BackupPlan, String> {
+    prepare_backup_plan_with_inventory(app, id, sessions, None).await
+}
+
+pub(crate) async fn prepare_backup_plan_with_inventory(
+    app: AppHandle,
+    id: String,
+    sessions: State<'_, ProviderSessionStore>,
+    inventory: Option<&ReconciledInventory<'_>>,
+) -> Result<BackupPlan, String> {
     let workspace = find_workspace(&app, &id)?;
     if !matches!(workspace.sync_mode, SyncMode::Backup) {
         return Err("Phase 4 only prepares upload plans for backup-mode workspaces.".into());
@@ -173,13 +190,20 @@ pub async fn prepare_backup_plan(
         return Err("Phase 4 currently supports Google Drive backup only.".into());
     }
     ensure_managed_backup_root(&binding.remote_path)?;
-    let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
-        "Google Drive session is not active. Reconnect before preparing a backup.".to_string()
-    })?;
+    if let Some(inventory) = inventory {
+        inventory.validate(&workspace, &binding)?;
+    } else {
+        let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
+            "Google Drive session is not active. Reconnect before preparing a backup.".to_string()
+        })?;
 
-    refresh_local_inventory(&app, &id).await?;
-    refresh_remote_inventory(&app, &id, token).await?;
-    backup::create_plan(&app, &id)
+        refresh_local_inventory(&app, &id).await?;
+        refresh_remote_inventory(&app, &id, token).await?;
+    }
+
+    tauri::async_runtime::spawn_blocking(move || backup::create_plan(&app, &id))
+        .await
+        .map_err(|error| format!("Transfer planning worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -227,11 +251,14 @@ async fn refresh_local_inventory(app: &AppHandle, id: &str) -> Result<ScanReport
     let workspace = find_workspace(app, id)?;
     let root = PathBuf::from(workspace.local_path);
     let workspace_id = id.to_string();
-    let outcome = tauri::async_runtime::spawn_blocking(move || scanner::scan(&workspace_id, &root))
-        .await
-        .map_err(|error| format!("Local scan worker failed: {error}"))??;
-    record_scan(app, &outcome.report, &outcome.inventory)?;
-    Ok(outcome.report)
+    let scan_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = scanner::scan(&workspace_id, &root)?;
+        record_scan(&scan_app, &outcome.report, &outcome.inventory)?;
+        Ok(outcome.report)
+    })
+    .await
+    .map_err(|error| format!("Local scan worker failed: {error}"))?
 }
 
 async fn refresh_remote_inventory(
@@ -246,27 +273,27 @@ async fn refresh_remote_inventory(
     }
 
     let inventory_app = app.clone();
-    let inventory_path = binding.remote_path.clone();
-    let observations = tauri::async_runtime::spawn_blocking(move || {
-        rclone::list_google_drive_files(&inventory_app, &token, &inventory_path)
+    let workspace_id = id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let observations =
+            rclone::list_google_drive_files(&inventory_app, &token, &binding.remote_path)?;
+        let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
+            sum.checked_add(item.size)
+                .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
+        })?;
+        let report = RemoteInventoryReport {
+            workspace_id,
+            provider_id: provider.id,
+            remote_path: binding.remote_path,
+            scanned_at: Utc::now().to_rfc3339(),
+            file_count: observations.len() as u64,
+            total_bytes,
+        };
+        provider_storage::record_remote_inventory(&inventory_app, &report, &observations)?;
+        Ok(report)
     })
     .await
-    .map_err(|error| format!("Remote inventory worker failed: {error}"))??;
-
-    let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
-        sum.checked_add(item.size)
-            .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
-    })?;
-    let report = RemoteInventoryReport {
-        workspace_id: id.to_string(),
-        provider_id: provider.id,
-        remote_path: binding.remote_path,
-        scanned_at: Utc::now().to_rfc3339(),
-        file_count: observations.len() as u64,
-        total_bytes,
-    };
-    provider_storage::record_remote_inventory(app, &report, &observations)?;
-    Ok(report)
+    .map_err(|error| format!("Remote inventory worker failed: {error}"))?
 }
 
 async fn execute_backup_operation(

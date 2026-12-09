@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Download, LoaderCircle, RefreshCw, Rocket, X } from "lucide-react";
-import { getContinuousSyncStatus, listWorkspaces } from "./lib/bridge";
+import { listContinuousSyncStatuses } from "./lib/bridge";
 import "./update.css";
 
 export type UpdateBehavior = "notify" | "automatic";
@@ -53,8 +53,7 @@ function errorMessage(error: unknown) {
 }
 
 async function hasActiveSync() {
-  const workspaces = await listWorkspaces();
-  const statuses = await Promise.all(workspaces.map((workspace) => getContinuousSyncStatus(workspace.id)));
+  const statuses = await listContinuousSyncStatuses();
   return statuses.some((status) => status.state === "running" || status.state === "debouncing");
 }
 

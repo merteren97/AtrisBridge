@@ -164,6 +164,55 @@ pub fn manifest_value() -> Result<Value, String> {
         .map_err(|error| format!("Could not encode AtrisBridge MCP manifest: {error}"))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum McpToolErrorKind {
+    InvalidArguments,
+    AuthorizationDenied,
+    AuthorityError,
+}
+
+impl McpToolErrorKind {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::InvalidArguments => "invalid_arguments",
+            Self::AuthorizationDenied => "authorization_denied",
+            Self::AuthorityError => "authority_error",
+        }
+    }
+}
+
+pub(crate) fn classify_tool_error(message: &str) -> McpToolErrorKind {
+    // The desktop command APIs return strings. Match their stable boundary messages
+    // before transport redaction and preserve the original text for the caller.
+    if message.starts_with("Invalid AtrisBridge MCP tool arguments:")
+        || message.starts_with("Unknown AtrisBridge MCP tool '")
+        || message.starts_with("Unsupported AI capability '")
+        || message == "This AtrisBridge MCP tool does not accept arguments."
+    {
+        return McpToolErrorKind::InvalidArguments;
+    }
+    if message.starts_with("AI session is not authorized for capability '")
+        || message.starts_with("AI session is not active (status: ")
+        || message
+            .strip_prefix("AI capability '")
+            .is_some_and(|detail| {
+                detail.ends_with("' requires explicit session approval.")
+                    || detail.ends_with("' is denied for this client and workspace.")
+            })
+        || matches!(
+            message,
+            "AI session was not found."
+                | "AI session was not found for the authenticated MCP client."
+                | "AI changeset is not owned by the current workspace session."
+                | "AI task is not owned by the authenticated MCP client."
+                | "AI task was not found for the authenticated client."
+        )
+    {
+        return McpToolErrorKind::AuthorizationDenied;
+    }
+    McpToolErrorKind::AuthorityError
+}
+
 pub fn dispatch_tool(
     app: &AppHandle,
     principal: &str,
@@ -283,7 +332,12 @@ pub fn dispatch_tool(
         }
         "changeset_get" => {
             let args: ChangesetIdArgs = decode(arguments)?;
-            owned_session(app, principal, &args.session_id)?;
+            ai_gateway::authorize_owned_session(
+                app,
+                principal,
+                &args.session_id,
+                "workspace.read",
+            )?;
             let changeset = ai_changeset::get_ai_changeset(app.clone(), args.changeset_id)?;
             if changeset.session_id != args.session_id {
                 return Err("AI changeset is not owned by the current workspace session.".into());
@@ -292,7 +346,12 @@ pub fn dispatch_tool(
         }
         "changeset_list" => {
             let args: SessionLimitArgs = decode(arguments)?;
-            owned_session(app, principal, &args.session_id)?;
+            ai_gateway::authorize_owned_session(
+                app,
+                principal,
+                &args.session_id,
+                "workspace.read",
+            )?;
             encode(list_session_changesets(
                 app,
                 &args.session_id,
@@ -310,7 +369,8 @@ pub fn dispatch_tool(
         }
         "worktree_list" => {
             let args: SessionIdArgs = decode(arguments)?;
-            let session = owned_session(app, principal, &args.session_id)?;
+            let session =
+                ai_gateway::authorize_owned_session(app, principal, &args.session_id, "git.local")?;
             let worktrees = ai_git::list_ai_worktrees(app.clone(), session.workspace_id)?
                 .into_iter()
                 .filter(|worktree| worktree.session_id == args.session_id)
@@ -319,7 +379,7 @@ pub fn dispatch_tool(
         }
         "worktree_discard" => {
             let args: WorktreeDiscardArgs = decode(arguments)?;
-            owned_session(app, principal, &args.session_id)?;
+            ai_gateway::authorize_owned_session(app, principal, &args.session_id, "git.local")?;
             encode(ai_git::discard_ai_worktree(
                 app.clone(),
                 args.session_id,
@@ -513,23 +573,7 @@ fn allowed_workspace_ids(
 }
 
 fn owned_session(app: &AppHandle, principal: &str, session_id: &str) -> Result<AiSession, String> {
-    let connection = open_database(app)?;
-    let owner = connection
-        .query_row(
-            "SELECT client_id FROM ai_sessions WHERE id = ?1",
-            params![session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| format!("Could not verify AI session ownership: {error}"))?
-        .ok_or_else(|| "AI session was not found.".to_string())?;
-    if owner != principal {
-        return Err("AI session is not owned by the authenticated MCP client.".into());
-    }
-    ai_gateway::list_ai_sessions(app.clone(), None)?
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .ok_or_else(|| "AI session disappeared while verifying ownership.".to_string())
+    ai_gateway::load_owned_session(app, principal, session_id)
 }
 
 fn ensure_changeset_session(
@@ -618,6 +662,30 @@ fn require_empty_object(value: Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_error_categories_distinguish_arguments_permission_and_storage() {
+        for (message, expected) in [
+            (
+                "Invalid AtrisBridge MCP tool arguments: missing field sessionId",
+                "invalid_arguments",
+            ),
+            (
+                "AI capability 'workspace.read' requires explicit session approval.",
+                "authorization_denied",
+            ),
+            (
+                "AI session is not authorized for capability 'workspace.read'.",
+                "authorization_denied",
+            ),
+            (
+                "Could not start AI authorization transaction: database is locked",
+                "authority_error",
+            ),
+        ] {
+            assert_eq!(classify_tool_error(message).code(), expected);
+        }
+    }
 
     #[test]
     fn terminal_task_statuses_are_explicit() {

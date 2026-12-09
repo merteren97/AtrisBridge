@@ -8,7 +8,7 @@ const file = resolve("src/lib/remote-mcp-grants.ts");
 const transpiled = ts.transpileModule(readFileSync(file, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { combineAuthorizedRemoteMcpClients } = await import(
+const { combineAuthorizedRemoteMcpClients, createRemoteMcpGrantStore } = await import(
   "data:text/javascript;base64," + Buffer.from(transpiled.outputText).toString("base64")
 );
 
@@ -61,4 +61,21 @@ test("same-client authorizations retain their distinct principals and server rou
   );
   assert.deepEqual(results.map((x) => x.principal), [idA, idB]);
   assert(results.every((x) => x.observed));
+});
+
+test("an older request cannot restore a revoked grant after the post-revoke refresh", async () => {
+  const reads = [];
+  const store = createRemoteMcpGrantStore(() => new Promise((resolve) => reads.push(resolve)));
+  const oldRequest = store.refresh();
+  assert.equal(store.refresh(), oldRequest);
+
+  const mutation = store.mutate(async () => true, idA);
+  await Promise.resolve();
+  assert.equal(reads.length, 2);
+  reads[1]([seen(idB)]);
+  await mutation;
+
+  reads[0]([seen(idA), seen(idB)]);
+  await oldRequest;
+  assert.deepEqual(store.getSnapshot().clients.map((client) => client.principal), [idB]);
 });

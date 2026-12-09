@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -24,11 +24,14 @@ const RELAY_REFRESH_MARGIN_SECONDS: i64 = 120;
 const MAX_SAFE_SESSION_GENERATION: u64 = 9_007_199_254_740_991;
 const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_REFRESH_TOKEN_BYTES: usize = 1024;
+const BRIDGE_ACCESS_TIMEOUT: Duration = Duration::from_secs(10);
+const BRIDGE_ACCESS_SHARE_WINDOW: Duration = Duration::from_secs(5);
 static AUTH_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Default)]
 pub struct AtrisHubAuthState {
     inner: Arc<Mutex<AuthRuntime>>,
+    bridge_access: Arc<Mutex<Option<BridgeAccessCheck>>>,
 }
 
 #[derive(Default)]
@@ -51,6 +54,93 @@ pub(crate) struct DesktopSessionCredential {
     pub(crate) access_token: String,
     pub(crate) access_token_expires_at: DateTime<Utc>,
     pub(crate) session_expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BridgeSessionIdentity {
+    user_id: String,
+    device_id: String,
+    desktop_session_id: String,
+    session_generation: u64,
+}
+
+impl DesktopSessionCredential {
+    fn access_identity(&self) -> BridgeSessionIdentity {
+        BridgeSessionIdentity {
+            user_id: self.user_id.clone(),
+            device_id: self.device_id.clone(),
+            desktop_session_id: self.desktop_session_id.clone(),
+            session_generation: self.session_generation,
+        }
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.user_id == other.user_id
+            && self.device_id == other.device_id
+            && self.desktop_session_id == other.desktop_session_id
+            && self.session_generation == other.session_generation
+            && self.access_token == other.access_token
+    }
+}
+
+#[derive(Clone)]
+struct BridgeAccess {
+    allowed: bool,
+    response: serde_json::Value,
+}
+
+struct BridgeAccessCheck {
+    identity: BridgeSessionIdentity,
+    checked_at: Instant,
+    result: Result<BridgeAccess, BridgeAccessError>,
+    last_rejection: Option<BridgeAccessError>,
+}
+
+impl BridgeAccessCheck {
+    fn outcome(&self) -> Result<(BridgeAccess, Instant), BridgeAccessError> {
+        match &self.result {
+            Ok(access) => Ok((access.clone(), self.checked_at)),
+            Err(BridgeAccessError::Transient) => {
+                Err(self.last_rejection.unwrap_or(BridgeAccessError::Transient))
+            }
+            Err(error) => Err(*error),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BridgeRequest {
+    Access,
+    Activity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeAccessError {
+    Transient,
+    Rejected,
+    Invalid,
+    SessionChanged,
+    Denied,
+}
+
+impl BridgeAccessError {
+    fn message(self) -> String {
+        match self {
+            Self::Transient => "Application access is temporarily unavailable.",
+            Self::Rejected => "AtrisHub rejected the current desktop session.",
+            Self::Invalid => "AtrisHub returned an invalid application access response.",
+            Self::SessionChanged => "The AtrisHub desktop session changed.",
+            Self::Denied => "AtrisBridge cloud features require an active Premium membership.",
+        }
+        .into()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RelayAccessCheck {
+    Allowed(Instant),
+    TransientFailure,
+    CredentialChanged,
 }
 
 #[derive(Debug, Clone)]
@@ -483,14 +573,186 @@ fn current_desktop_session_credential(
     }))
 }
 
-pub(crate) fn desktop_session_credential(
+pub(crate) fn ensure_desktop_session_credential(
     app: &AppHandle,
     state: &AtrisHubAuthState,
 ) -> Result<Option<DesktopSessionCredential>, String> {
-    current_desktop_session_credential(app, state, 0)
+    let Some(credential) = refresh_desktop_session_credential(app, state)? else {
+        return Ok(None);
+    };
+    check_bridge_access(app, state, &credential, false).map_err(BridgeAccessError::message)?;
+    Ok(Some(credential))
 }
 
-pub(crate) fn ensure_desktop_session_credential(
+pub(crate) fn relay_desktop_session_credential(
+    app: &AppHandle,
+    state: &AtrisHubAuthState,
+) -> Result<Option<(DesktopSessionCredential, Instant)>, String> {
+    let Some(credential) = refresh_desktop_session_credential(app, state)? else {
+        return Ok(None);
+    };
+    let confirmed_at =
+        check_bridge_access(app, state, &credential, true).map_err(BridgeAccessError::message)?;
+    Ok(Some((credential, confirmed_at)))
+}
+
+pub(crate) fn revalidate_relay_credential(
+    app: &AppHandle,
+    state: &AtrisHubAuthState,
+    expected: &DesktopSessionCredential,
+) -> Result<RelayAccessCheck, String> {
+    let current = refresh_desktop_session_credential(app, state)?;
+    if !current
+        .as_ref()
+        .is_some_and(|value| expected.same_binding(value))
+    {
+        return Ok(RelayAccessCheck::CredentialChanged);
+    }
+    match check_bridge_access(app, state, expected, false) {
+        Ok(confirmed_at) => Ok(RelayAccessCheck::Allowed(confirmed_at)),
+        Err(BridgeAccessError::SessionChanged) => Ok(RelayAccessCheck::CredentialChanged),
+        Err(BridgeAccessError::Transient) => Ok(RelayAccessCheck::TransientFailure),
+        Err(error) => Err(error.message()),
+    }
+}
+
+fn bridge_app_request(
+    token: &str,
+    operation: BridgeRequest,
+) -> Result<BridgeAccess, BridgeAccessError> {
+    let client =
+        client_with_timeout(BRIDGE_ACCESS_TIMEOUT).map_err(|_| BridgeAccessError::Transient)?;
+    let request = match operation {
+        BridgeRequest::Access => client.get("https://atrishub.com/api/apps/bridge/access"),
+        BridgeRequest::Activity => client.post("https://atrishub.com/api/apps/bridge/activity"),
+    };
+    let response = request
+        .bearer_auth(token)
+        .send()
+        .map_err(|_| BridgeAccessError::Transient)?;
+    let status = response.status();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(BridgeAccessError::Transient);
+    }
+    if status == StatusCode::FORBIDDEN && matches!(operation, BridgeRequest::Activity) {
+        // Activity reports policy denial as HTTP 403 with the policy attached.
+        return response
+            .json()
+            .ok()
+            .and_then(|value| parse_bridge_access(value).ok())
+            .filter(|access| !access.allowed)
+            .ok_or(BridgeAccessError::Rejected);
+    }
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(BridgeAccessError::Rejected);
+    }
+    if !status.is_success() {
+        return Err(BridgeAccessError::Invalid);
+    }
+    let value = response.json().map_err(|error| {
+        if error.is_timeout() {
+            BridgeAccessError::Transient
+        } else {
+            BridgeAccessError::Invalid
+        }
+    })?;
+    parse_bridge_access(value)
+}
+
+fn parse_bridge_access(response: serde_json::Value) -> Result<BridgeAccess, BridgeAccessError> {
+    let access = &response["access"];
+    if access["appId"].as_str() != Some("bridge") {
+        return Err(BridgeAccessError::Invalid);
+    }
+    let allowed = access["allowed"]
+        .as_bool()
+        .ok_or(BridgeAccessError::Invalid)?;
+    Ok(BridgeAccess { allowed, response })
+}
+
+fn check_bridge_access(
+    app: &AppHandle,
+    state: &AtrisHubAuthState,
+    credential: &DesktopSessionCredential,
+    fresh: bool,
+) -> Result<Instant, BridgeAccessError> {
+    let (access, checked_at) =
+        request_shared_bridge_access(app, state, credential, BridgeRequest::Access, fresh)?;
+    if access.allowed {
+        Ok(checked_at)
+    } else {
+        Err(BridgeAccessError::Denied)
+    }
+}
+
+fn request_shared_bridge_access(
+    app: &AppHandle,
+    state: &AtrisHubAuthState,
+    credential: &DesktopSessionCredential,
+    operation: BridgeRequest,
+    fresh: bool,
+) -> Result<(BridgeAccess, Instant), BridgeAccessError> {
+    let started_at = Instant::now();
+    // Serialize access checks so grant polling and the relay can share an overlapping result.
+    let mut cache = state
+        .bridge_access
+        .lock()
+        .map_err(|_| BridgeAccessError::Invalid)?;
+    verify_current_bridge_credential(app, state, credential)?;
+    let identity = credential.access_identity();
+    let previous = cache
+        .as_ref()
+        .filter(|previous| previous.identity == identity);
+    if matches!(operation, BridgeRequest::Access) {
+        if let Some(previous) = previous.filter(|previous| {
+            previous.checked_at >= started_at
+                || (!fresh && previous.checked_at.elapsed() < BRIDGE_ACCESS_SHARE_WINDOW)
+        }) {
+            return previous.outcome();
+        }
+    }
+
+    let result = bridge_app_request(&credential.access_token, operation);
+    let checked_at = Instant::now();
+    verify_current_bridge_credential(app, state, credential)?;
+    let last_rejection = match &result {
+        Ok(access) if access.allowed => None,
+        Ok(_) => Some(BridgeAccessError::Denied),
+        Err(BridgeAccessError::Transient) => previous.and_then(|check| check.last_rejection),
+        Err(error) => Some(*error),
+    };
+    let check = BridgeAccessCheck {
+        identity,
+        checked_at,
+        result,
+        last_rejection,
+    };
+    let result = match operation {
+        BridgeRequest::Access => check.outcome(),
+        BridgeRequest::Activity => check.result.clone().map(|access| (access, checked_at)),
+    };
+    *cache = Some(check);
+    result
+}
+
+fn verify_current_bridge_credential(
+    app: &AppHandle,
+    state: &AtrisHubAuthState,
+    credential: &DesktopSessionCredential,
+) -> Result<(), BridgeAccessError> {
+    let current = current_desktop_session_credential(app, state, 0)
+        .map_err(|_| BridgeAccessError::Invalid)?;
+    if current
+        .as_ref()
+        .is_some_and(|current| current.same_binding(credential))
+    {
+        Ok(())
+    } else {
+        Err(BridgeAccessError::SessionChanged)
+    }
+}
+
+fn refresh_desktop_session_credential(
     app: &AppHandle,
     state: &AtrisHubAuthState,
 ) -> Result<Option<DesktopSessionCredential>, String> {
@@ -585,6 +847,24 @@ pub fn atrishub_auth_status(
 }
 
 #[tauri::command]
+pub async fn atrishub_app_activity(
+    app: AppHandle,
+    state: State<'_, AtrisHubAuthState>,
+) -> Result<serde_json::Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let credential = refresh_desktop_session_credential(&app, &state)?
+            .ok_or("AtrisHub sign-in required.")?;
+        // Activity already evaluates access on the server, including a policy-denied response.
+        request_shared_bridge_access(&app, &state, &credential, BridgeRequest::Activity, true)
+            .map(|(access, _)| access.response)
+            .map_err(BridgeAccessError::message)
+    })
+    .await
+    .map_err(|_| "Application activity unavailable.".to_string())?
+}
+
+#[tauri::command]
 pub async fn login_atrishub(
     app: AppHandle,
     state: State<'_, AtrisHubAuthState>,
@@ -602,7 +882,11 @@ pub async fn login_atrishub(
             .lock()
             .map_err(|_| "AtrisHub refresh operation lock is unavailable.".to_string())?;
         match send_login(&app, &identity, &password) {
-            Ok(response) => commit_session(&app, &auth_state, response, remember_device),
+            Ok(response) => {
+                let snapshot = commit_session(&app, &auth_state, response, remember_device)?;
+                crate::remote_mcp_relay::notify_auth_changed(&app);
+                Ok(snapshot)
+            }
             Err(failure) => Err(failure.message),
         }
     })
@@ -684,6 +968,7 @@ pub async fn logout_atrishub(
                 .map_err(|_| "AtrisHub authentication state is unavailable.".to_string())?;
             *runtime = AuthRuntime::default();
         }
+        crate::remote_mcp_relay::notify_auth_changed(&app);
         if let Some(token) = remote_token.as_deref() {
             send_logout(token);
         }
@@ -720,6 +1005,49 @@ mod tests {
                 FailureKind::Unauthorized
             );
         }
+    }
+
+    #[test]
+    fn bridge_policy_replies_carry_the_decision_for_the_expected_app() {
+        let denied = serde_json::json!({
+            "access": { "appId": "bridge", "allowed": false, "announcement": "Premium required" }
+        });
+        let access = parse_bridge_access(denied.clone()).expect("explicit policy denial");
+        assert!(!access.allowed);
+        assert_eq!(access.response, denied);
+        for invalid in [
+            serde_json::json!({"access": {"appId": "agent", "allowed": true}}),
+            serde_json::json!({"access": {"appId": "bridge", "allowed": "true"}}),
+        ] {
+            assert!(matches!(
+                parse_bridge_access(invalid),
+                Err(BridgeAccessError::Invalid)
+            ));
+        }
+    }
+
+    #[test]
+    fn transient_response_does_not_erase_a_known_rejection() {
+        let check = BridgeAccessCheck {
+            identity: BridgeSessionIdentity {
+                user_id: "user".into(),
+                device_id: "device".into(),
+                desktop_session_id: "session".into(),
+                session_generation: 1,
+            },
+            checked_at: Instant::now(),
+            result: Err(BridgeAccessError::Transient),
+            last_rejection: Some(BridgeAccessError::Denied),
+        };
+        assert!(matches!(check.outcome(), Err(BridgeAccessError::Denied)));
+        assert!(matches!(
+            BridgeAccessCheck {
+                last_rejection: None,
+                ..check
+            }
+            .outcome(),
+            Err(BridgeAccessError::Transient)
+        ));
     }
 
     #[test]
