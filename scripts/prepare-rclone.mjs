@@ -86,16 +86,25 @@ try {
 function extractArchive(archivePath, destinationPath) {
   let result;
   if (process.platform === "win32") {
-    const quote = (value) => value.replaceAll("'", "''");
     result = spawnSync(
       "powershell.exe",
       [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `Expand-Archive -LiteralPath '${quote(archivePath)}' -DestinationPath '${quote(destinationPath)}' -Force`,
+        "$ErrorActionPreference = 'Stop'; " +
+          "Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+          "[System.IO.Compression.ZipFile]::ExtractToDirectory(" +
+          "$env:ATRISBRIDGE_RCLONE_ARCHIVE, $env:ATRISBRIDGE_RCLONE_EXTRACT_DIR)",
       ],
-      { stdio: "inherit" },
+      {
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          ATRISBRIDGE_RCLONE_ARCHIVE: archivePath,
+          ATRISBRIDGE_RCLONE_EXTRACT_DIR: destinationPath,
+        },
+      },
     );
   } else if (process.platform === "darwin") {
     result = spawnSync("ditto", ["-x", "-k", archivePath, destinationPath], { stdio: "inherit" });
