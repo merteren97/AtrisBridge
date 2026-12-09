@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::{
+    continuous::ReconciledInventory,
     database::open_database,
     models::{RemoteFileObservation, RemoteInventoryReport, SyncMode, Workspace},
     provider_sessions::ProviderSessionStore,
@@ -266,6 +267,15 @@ pub async fn prepare_sync_plan(
     id: String,
     sessions: State<'_, ProviderSessionStore>,
 ) -> Result<SyncPlan, String> {
+    prepare_sync_plan_with_inventory(app, id, sessions, None).await
+}
+
+pub(crate) async fn prepare_sync_plan_with_inventory(
+    app: AppHandle,
+    id: String,
+    sessions: State<'_, ProviderSessionStore>,
+    inventory: Option<&ReconciledInventory<'_>>,
+) -> Result<SyncPlan, String> {
     let workspace = find_workspace(&app, &id)?;
     if !matches!(workspace.sync_mode, SyncMode::TwoWay) {
         return Err(
@@ -277,15 +287,24 @@ pub async fn prepare_sync_plan(
         return Err("Phase 6 currently supports Google Drive two-way synchronization only.".into());
     }
     ensure_managed_root(&binding.remote_path)?;
-    let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
-        "Google Drive session is not active. Reconnect before preparing two-way sync.".to_string()
-    })?;
+    if let Some(inventory) = inventory {
+        inventory.validate(&workspace, &binding)?;
+    } else {
+        let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
+            "Google Drive session is not active. Reconnect before preparing two-way sync."
+                .to_string()
+        })?;
 
-    refresh_local_inventory(&app, &id).await?;
-    refresh_remote_inventory(&app, &id, token).await?;
+        refresh_local_inventory(&app, &id).await?;
+        refresh_remote_inventory(&app, &id, token).await?;
+    }
 
-    let mut connection = open_sync_database(&app)?;
-    create_plan_with_connection(&mut connection, &id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut connection = open_sync_database(&app)?;
+        create_plan_with_connection(&mut connection, &id)
+    })
+    .await
+    .map_err(|error| format!("Transfer planning worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -373,10 +392,13 @@ async fn refresh_local_inventory(app: &AppHandle, id: &str) -> Result<(), String
     let workspace = find_workspace(app, id)?;
     let root = PathBuf::from(workspace.local_path);
     let workspace_id = id.to_string();
-    let outcome = tauri::async_runtime::spawn_blocking(move || scanner::scan(&workspace_id, &root))
-        .await
-        .map_err(|error| format!("Local scan worker failed: {error}"))??;
-    record_scan(app, &outcome.report, &outcome.inventory)
+    let scan_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = scanner::scan(&workspace_id, &root)?;
+        record_scan(&scan_app, &outcome.report, &outcome.inventory)
+    })
+    .await
+    .map_err(|error| format!("Local scan worker failed: {error}"))?
 }
 
 async fn refresh_remote_inventory(app: &AppHandle, id: &str, token: String) -> Result<(), String> {
@@ -385,25 +407,26 @@ async fn refresh_remote_inventory(app: &AppHandle, id: &str, token: String) -> R
         return Err("This provider is not supported by the Phase 6 adapter.".into());
     }
     let inventory_app = app.clone();
-    let inventory_path = binding.remote_path.clone();
-    let observations = tauri::async_runtime::spawn_blocking(move || {
-        rclone::list_google_drive_files(&inventory_app, &token, &inventory_path)
+    let workspace_id = id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let observations =
+            rclone::list_google_drive_files(&inventory_app, &token, &binding.remote_path)?;
+        let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
+            sum.checked_add(item.size)
+                .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
+        })?;
+        let report = RemoteInventoryReport {
+            workspace_id,
+            provider_id: provider.id,
+            remote_path: binding.remote_path,
+            scanned_at: Utc::now().to_rfc3339(),
+            file_count: observations.len() as u64,
+            total_bytes,
+        };
+        provider_storage::record_remote_inventory(&inventory_app, &report, &observations)
     })
     .await
-    .map_err(|error| format!("Remote inventory worker failed: {error}"))??;
-    let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
-        sum.checked_add(item.size)
-            .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
-    })?;
-    let report = RemoteInventoryReport {
-        workspace_id: id.to_string(),
-        provider_id: provider.id,
-        remote_path: binding.remote_path,
-        scanned_at: Utc::now().to_rfc3339(),
-        file_count: observations.len() as u64,
-        total_bytes,
-    };
-    provider_storage::record_remote_inventory(app, &report, &observations)
+    .map_err(|error| format!("Remote inventory worker failed: {error}"))?
 }
 
 fn open_sync_database(app: &AppHandle) -> Result<Connection, String> {
@@ -622,10 +645,11 @@ fn create_plan_with_connection(
             )
             .map_err(|error| format!("Could not prepare two-way sync item insert: {error}"))?;
 
+        let ignore_matcher = scanner::SyncIgnoreMatcher::new(&workspace_root)?;
         for file in evidence {
             let collides = collision_keys.contains(&portable_path_key(&file.relative_path));
             let ignored = if file.local_present || file.remote_present {
-                scanner::is_path_ignored_for_sync(&workspace_root, &file.relative_path)?
+                ignore_matcher.is_ignored(&file.relative_path)?
             } else {
                 false
             };
@@ -1202,22 +1226,28 @@ async fn execute_download(
     workspace: &Workspace,
     token: &str,
 ) -> Result<(), String> {
+    let app = app.clone();
+    let workspace = workspace.clone();
+    let operation = operation.clone();
+    let token = token.to_owned();
     let remote_file_path =
         rclone::join_remote_path(&context.remote_path, &operation.relative_path)?;
-    let preflight_app = app.clone();
-    let preflight_token = token.to_string();
-    let preflight_path = remote_file_path.clone();
-    let preflight_relative = operation.relative_path.clone();
-    let preflight = tauri::async_runtime::spawn_blocking(move || {
-        rclone::stat_google_drive_file(
-            &preflight_app,
-            &preflight_token,
-            &preflight_path,
-            &preflight_relative,
-        )
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_download_blocking(&app, &operation, &workspace, &token, &remote_file_path)
     })
     .await
-    .map_err(|error| format!("Remote download preflight worker failed: {error}"))??;
+    .map_err(|error| format!("Two-way download worker failed: {error}"))?
+}
+
+fn execute_download_blocking(
+    app: &AppHandle,
+    operation: &SyncOperation,
+    workspace: &Workspace,
+    token: &str,
+    remote_file_path: &str,
+) -> Result<(), String> {
+    let preflight =
+        rclone::stat_google_drive_file(app, token, remote_file_path, &operation.relative_path)?;
     ensure_remote_matches_plan(operation, &preflight)?;
 
     let target = resolve_local_target(workspace, &operation.relative_path, true)?;
@@ -1226,21 +1256,7 @@ async fn execute_download(
     ensure_artifact_absent(&stage)?;
     ensure_artifact_absent(&backup)?;
 
-    let download_app = app.clone();
-    let download_token = token.to_string();
-    let download_path = remote_file_path.clone();
-    let download_stage = stage.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        download_remote_to_stage(
-            &download_app,
-            &download_token,
-            &download_path,
-            &download_stage,
-        )
-    })
-    .await
-    .map_err(|error| format!("Two-way download worker failed: {error}"))?;
-    if let Err(error) = result {
+    if let Err(error) = download_remote_to_stage(app, token, remote_file_path, &stage) {
         remove_regular_file_best_effort(&stage);
         return Err(error);
     }
@@ -1267,7 +1283,7 @@ async fn execute_download(
     let final_remote = match rclone::stat_google_drive_file(
         app,
         token,
-        &remote_file_path,
+        remote_file_path,
         &operation.relative_path,
     ) {
         Ok(observation) => observation,

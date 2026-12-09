@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 
@@ -93,6 +93,34 @@ pub fn fingerprint_file(path: &Path) -> Result<(u64, String), String> {
 }
 
 pub fn is_path_ignored_for_sync(root: &Path, relative_path: &str) -> Result<bool, String> {
+    let relative = sync_relative_path(relative_path)?;
+    if is_builtin_ignored(relative, false) {
+        return Ok(true);
+    }
+    SyncIgnoreMatcher::new(root)?.is_ignored(relative_path)
+}
+
+pub(crate) struct SyncIgnoreMatcher {
+    root: PathBuf,
+    custom: Option<Gitignore>,
+}
+
+impl SyncIgnoreMatcher {
+    pub(crate) fn new(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            custom: build_custom_ignore(root)?,
+        })
+    }
+
+    pub(crate) fn is_ignored(&self, relative_path: &str) -> Result<bool, String> {
+        let relative = sync_relative_path(relative_path)?;
+        Ok(is_builtin_ignored(relative, false)
+            || is_custom_ignored(&self.root.join(relative), false, self.custom.as_ref()))
+    }
+}
+
+fn sync_relative_path(relative_path: &str) -> Result<&Path, String> {
     let relative = Path::new(relative_path);
     if relative.is_absolute()
         || relative
@@ -101,16 +129,7 @@ pub fn is_path_ignored_for_sync(root: &Path, relative_path: &str) -> Result<bool
     {
         return Err("Sync candidate contains an unsafe relative path.".into());
     }
-    if is_builtin_ignored(relative, false) {
-        return Ok(true);
-    }
-
-    let matcher = build_custom_ignore(root)?;
-    Ok(is_custom_ignored(
-        &root.join(relative),
-        false,
-        matcher.as_ref(),
-    ))
+    Ok(relative)
 }
 
 fn build_custom_ignore(root: &Path) -> Result<Option<Gitignore>, String> {

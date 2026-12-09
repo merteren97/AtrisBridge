@@ -1,5 +1,6 @@
 use rusqlite::{params, OptionalExtension};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::Semaphore;
 
 use crate::{
     commands,
@@ -23,6 +24,8 @@ use crate::{
     },
 };
 
+static MANUAL_SCAN_SLOTS: Semaphore = Semaphore::const_new(2);
+
 #[tauri::command]
 pub fn guarded_remove_workspace(
     app: AppHandle,
@@ -32,17 +35,29 @@ pub fn guarded_remove_workspace(
 ) -> Result<(), String> {
     let _lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Configure)?;
     manager.stop_workspace(&id)?;
-    workspace_service::remove(&app, &id)
+    workspace_service::remove(&app, &id)?;
+    crate::continuous::emit_status_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn guarded_scan_workspace(
+pub async fn guarded_scan_workspace(
     app: AppHandle,
     id: String,
     coordinator: State<'_, WorkspaceMutationCoordinator>,
 ) -> Result<ScanReport, String> {
-    let _lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Observe)?;
-    commands::scan_workspace(app, id)
+    let lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Observe)?;
+    let permit = MANUAL_SCAN_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| "Workspace scan worker is unavailable.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let _lease = lease;
+        commands::scan_workspace(app, id)
+    })
+    .await
+    .map_err(|error| format!("Workspace scan worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -143,11 +158,16 @@ pub fn guarded_set_workspace_sync_mode(
 pub async fn guarded_enable_workspace_encryption(
     app: AppHandle,
     id: String,
-    sessions: State<'_, ProviderSessionStore>,
     coordinator: State<'_, WorkspaceMutationCoordinator>,
 ) -> Result<EncryptionEnableResult, String> {
-    let _lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Configure)?;
-    encryption::enable_workspace_encryption(app, id, sessions).await
+    let lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Configure)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        let sessions = app.state::<ProviderSessionStore>();
+        encryption::enable_workspace_encryption(&app, &id, &sessions)
+    })
+    .await
+    .map_err(|error| format!("Workspace encryption worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -155,11 +175,16 @@ pub async fn guarded_import_workspace_recovery_key(
     app: AppHandle,
     id: String,
     recovery_key: String,
-    sessions: State<'_, ProviderSessionStore>,
     coordinator: State<'_, WorkspaceMutationCoordinator>,
 ) -> Result<WorkspaceEncryptionStatus, String> {
-    let _lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Configure)?;
-    encryption::import_workspace_recovery_key(app, id, recovery_key, sessions).await
+    let lease = acquire_manual(&app, &id, &coordinator, WorkspaceOperationKind::Configure)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = lease;
+        let sessions = app.state::<ProviderSessionStore>();
+        encryption::import_workspace_recovery_key(&app, &id, &recovery_key, &sessions)
+    })
+    .await
+    .map_err(|error| format!("Workspace recovery key worker failed: {error}"))?
 }
 
 #[tauri::command]

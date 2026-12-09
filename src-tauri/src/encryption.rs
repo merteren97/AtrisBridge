@@ -1,6 +1,6 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::{
@@ -40,19 +40,18 @@ pub fn workspace_encryption_status(
     status(&app, &id)
 }
 
-#[tauri::command]
-pub async fn enable_workspace_encryption(
-    app: AppHandle,
-    id: String,
-    sessions: State<'_, ProviderSessionStore>,
+pub(crate) fn enable_workspace_encryption(
+    app: &AppHandle,
+    id: &str,
+    sessions: &ProviderSessionStore,
 ) -> Result<EncryptionEnableResult, String> {
-    ensure_attach_is_safe(&app, &id)?;
-    let (provider, binding) = provider_storage::get_provider_for_workspace(&app, &id)?;
+    ensure_attach_is_safe(app, id)?;
+    let (provider, binding) = provider_storage::get_provider_for_workspace(app, id)?;
     if provider.provider_type != "google_drive" {
         return Err("Phase 7 client-side encryption currently supports Google Drive only.".into());
     }
     ensure_managed_root(&binding.remote_path)?;
-    if load_record(&app, &id)?.is_some() {
+    if load_record(app, id)?.is_some() {
         return Err("Client-side encryption is already enabled for this workspace.".into());
     }
     let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
@@ -67,36 +66,36 @@ pub async fn enable_workspace_encryption(
     if let Some(existing) = secure_store::load_workspace_master_key(&key_ref)? {
         let master = parse_recovery_key(&existing)?;
         let context = context_from_master(&binding.remote_path, &master)?;
-        match rclone::verify_encryption_sentinel(&app, &token, &context) {
+        match rclone::verify_encryption_sentinel(app, &token, &context) {
             Ok(()) => {}
             Err(verify_error) => {
                 let live_files =
-                    rclone::list_raw_google_drive_files(&app, &token, &binding.remote_path)?;
+                    rclone::list_raw_google_drive_files(app, &token, &binding.remote_path)?;
                 let namespace_has_content =
-                    rclone::encrypted_namespace_exists(&app, &token, &context)?;
+                    rclone::encrypted_namespace_exists(app, &token, &context)?;
                 if !live_files.is_empty() || namespace_has_content {
                     return Err(format!(
                         "A protected encryption key exists, but its remote sentinel could not be verified: {verify_error}"
                     ));
                 }
-                rclone::write_encryption_sentinel(&app, &token, &context)?;
-                rclone::verify_encryption_sentinel(&app, &token, &context)?;
+                rclone::write_encryption_sentinel(app, &token, &context)?;
+                rclone::verify_encryption_sentinel(app, &token, &context)?;
             }
         }
         save_record(
-            &app,
-            &id,
+            app,
+            id,
             &key_ref,
             &binding.remote_path,
             &context.remote_namespace,
         )?;
         return Ok(EncryptionEnableResult {
-            status: status(&app, &id)?,
+            status: status(app, id)?,
             recovery_key: existing,
         });
     }
 
-    let live_files = rclone::list_raw_google_drive_files(&app, &token, &binding.remote_path)?;
+    let live_files = rclone::list_raw_google_drive_files(app, &token, &binding.remote_path)?;
     if !live_files.is_empty() {
         return Err(
             "Client-side encryption can only be enabled on an empty managed remote root. Existing plaintext or encrypted data was found; Phase 7 does not perform an in-place migration."
@@ -110,11 +109,11 @@ pub async fn enable_workspace_encryption(
     secure_store::store_workspace_master_key(&key_ref, &recovery_key)?;
 
     let setup_result = (|| -> Result<(), String> {
-        rclone::write_encryption_sentinel(&app, &token, &context)?;
-        rclone::verify_encryption_sentinel(&app, &token, &context)?;
+        rclone::write_encryption_sentinel(app, &token, &context)?;
+        rclone::verify_encryption_sentinel(app, &token, &context)?;
         save_record(
-            &app,
-            &id,
+            app,
+            id,
             &key_ref,
             &binding.remote_path,
             &context.remote_namespace,
@@ -129,7 +128,7 @@ pub async fn enable_workspace_encryption(
     }
 
     Ok(EncryptionEnableResult {
-        status: status(&app, &id)?,
+        status: status(app, id)?,
         recovery_key,
     })
 }
@@ -143,20 +142,19 @@ pub fn export_workspace_recovery_key(app: AppHandle, id: String) -> Result<Strin
     })
 }
 
-#[tauri::command]
-pub async fn import_workspace_recovery_key(
-    app: AppHandle,
-    id: String,
-    recovery_key: String,
-    sessions: State<'_, ProviderSessionStore>,
+pub(crate) fn import_workspace_recovery_key(
+    app: &AppHandle,
+    id: &str,
+    recovery_key: &str,
+    sessions: &ProviderSessionStore,
 ) -> Result<WorkspaceEncryptionStatus, String> {
-    let existing_record = load_record(&app, &id)?;
+    let existing_record = load_record(app, id)?;
     if existing_record.is_some() {
-        ensure_no_active_transfer_plans(&app, &id)?;
+        ensure_no_active_transfer_plans(app, id)?;
     } else {
-        ensure_attach_is_safe(&app, &id)?;
+        ensure_attach_is_safe(app, id)?;
     }
-    let (provider, binding) = provider_storage::get_provider_for_workspace(&app, &id)?;
+    let (provider, binding) = provider_storage::get_provider_for_workspace(app, id)?;
     if provider.provider_type != "google_drive" {
         return Err("Phase 7 client-side encryption currently supports Google Drive only.".into());
     }
@@ -165,10 +163,10 @@ pub async fn import_workspace_recovery_key(
         "Google Drive credential is unavailable. Reconnect before importing an encryption key."
             .to_string()
     })?;
-    let master = parse_recovery_key(&recovery_key)?;
+    let master = parse_recovery_key(recovery_key)?;
     let normalized_key = format_recovery_key(&master);
     let context = context_from_master(&binding.remote_path, &master)?;
-    rclone::verify_encryption_sentinel(&app, &token, &context)?;
+    rclone::verify_encryption_sentinel(app, &token, &context)?;
 
     let account_identity = provider.account_label.as_deref().ok_or_else(|| {
         "Google Drive account identity is unavailable; reconnect before managing encryption."
@@ -185,13 +183,13 @@ pub async fn import_workspace_recovery_key(
     }
     secure_store::store_workspace_master_key(&key_ref, &normalized_key)?;
     save_record(
-        &app,
-        &id,
+        app,
+        id,
         &key_ref,
         &binding.remote_path,
         &context.remote_namespace,
     )?;
-    status(&app, &id)
+    status(app, id)
 }
 
 pub fn status(app: &AppHandle, workspace_id: &str) -> Result<WorkspaceEncryptionStatus, String> {

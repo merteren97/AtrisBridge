@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 use tokio::{
     sync::{mpsc, Semaphore},
-    time::{interval, sleep, timeout, Duration, MissedTickBehavior},
+    time::{interval, sleep, sleep_until, timeout, Duration, MissedTickBehavior},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -27,7 +27,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::{
-    atris_auth::{self, AtrisHubAuthState, DesktopSessionCredential},
+    atris_auth::{self, AtrisHubAuthState, DesktopSessionCredential, RelayAccessCheck},
     remote_mcp_protocol::{self, RelayRequest, ResponseBinding},
 };
 
@@ -39,6 +39,7 @@ const MAX_LOCAL_INFLIGHT: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const ACCESS_CONFIRMATION_LIFETIME: Duration = Duration::from_secs(45);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 const WATCHDOG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(25);
 const SIGNED_OUT_RETRY: Duration = Duration::from_secs(5);
@@ -348,7 +349,7 @@ async fn relay_loop(
 ) {
     let mut reconnect_seconds = 1u64;
     loop {
-        let credential = match load_relay_credential(app.clone()).await {
+        let (credential, confirmed_at) = match load_relay_credential(app.clone()).await {
             Ok(Some(value)) => value,
             Ok(None) => {
                 mark_signed_out(&manager);
@@ -372,7 +373,15 @@ async fn relay_loop(
         match connect_relay(&credential).await {
             Ok(socket) => {
                 reconnect_seconds = 1;
-                match run_connection(app.clone(), credential, socket, &mut wake_rx, &manager).await
+                match run_connection(
+                    app.clone(),
+                    credential,
+                    confirmed_at,
+                    socket,
+                    &mut wake_rx,
+                    &manager,
+                )
+                .await
                 {
                     Ok(ConnectionExit::CredentialChanged) => continue,
                     Ok(ConnectionExit::RemoteClosed) => {
@@ -420,10 +429,12 @@ async fn wait_or_wake(wake_rx: &mut mpsc::UnboundedReceiver<()>, duration: Durat
     }
 }
 
-async fn load_relay_credential(app: AppHandle) -> Result<Option<DesktopSessionCredential>, String> {
+async fn load_relay_credential(
+    app: AppHandle,
+) -> Result<Option<(DesktopSessionCredential, StdInstant)>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AtrisHubAuthState>();
-        atris_auth::ensure_desktop_session_credential(&app, state.inner())
+        atris_auth::relay_desktop_session_credential(&app, state.inner())
     })
     .await
     .map_err(|error| format!("AtrisBridge remote MCP auth worker failed: {error}"))?
@@ -451,13 +462,21 @@ async fn connect_relay(credential: &DesktopSessionCredential) -> Result<RelaySoc
 async fn run_connection(
     app: AppHandle,
     credential: DesktopSessionCredential,
+    confirmed_at: StdInstant,
     socket: RelaySocket,
     wake_rx: &mut mpsc::UnboundedReceiver<()>,
     manager: &RemoteMcpRelayManager,
 ) -> Result<ConnectionExit, String> {
+    let mut auth_deadline = access_confirmation_deadline(&credential, confirmed_at);
     let (mut writer, mut reader) = socket.split();
     match await_relay_ready(&mut writer, &mut reader, &credential, wake_rx).await? {
         RelayReadyOutcome::Ready(connection_id) => {
+            if StdInstant::now() >= auth_deadline {
+                let _ = writer.send(Message::Close(None)).await;
+                return Err(
+                    "AtrisHub access confirmation expired before the relay became ready.".into(),
+                );
+            }
             send_writer_json(&mut writer, relay_capabilities(&connection_id)).await?;
             mark_online(manager);
         }
@@ -466,7 +485,8 @@ async fn run_connection(
 
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Message>(MAX_LOCAL_INFLIGHT * 2);
     let permits = Arc::new(Semaphore::new(MAX_LOCAL_INFLIGHT));
-    let (auth_result_tx, mut auth_result_rx) = mpsc::unbounded_channel::<Result<bool, String>>();
+    let (auth_result_tx, mut auth_result_rx) =
+        mpsc::unbounded_channel::<Result<RelayAccessCheck, String>>();
     let mut auth_check_inflight = false;
     let mut auth_tick = interval(AUTH_CHECK_INTERVAL);
     auth_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -477,13 +497,28 @@ async fn run_connection(
     let mut awaiting_pong_since: Option<StdInstant> = None;
 
     loop {
+        if StdInstant::now() >= auth_deadline {
+            let _ = writer.send(Message::Close(None)).await;
+            return Err(
+                "AtrisHub access confirmation expired while the relay was connected.".into(),
+            );
+        }
+        let access_expiry = sleep_until(tokio::time::Instant::from_std(auth_deadline)).fuse();
         let outgoing = outgoing_rx.recv().fuse();
         let incoming = reader.next().fuse();
         let auth = auth_tick.tick().fuse();
         let auth_result = auth_result_rx.recv().fuse();
         let watchdog = watchdog_tick.tick().fuse();
         let wake = wake_rx.recv().fuse();
-        futures_util::pin_mut!(outgoing, incoming, auth, auth_result, watchdog, wake);
+        futures_util::pin_mut!(
+            outgoing,
+            incoming,
+            auth,
+            auth_result,
+            access_expiry,
+            watchdog,
+            wake
+        );
 
         futures_util::select! {
             outgoing = outgoing => {
@@ -568,7 +603,7 @@ async fn run_connection(
                     let expected = credential.clone();
                     let result_tx = auth_result_tx.clone();
                     tauri::async_runtime::spawn(async move {
-                        let result = credential_still_current(auth_app, &expected).await;
+                        let result = check_relay_credential(auth_app, expected).await;
                         let _ = result_tx.send(result);
                     });
                 }
@@ -576,8 +611,13 @@ async fn run_connection(
             auth_result = auth_result => {
                 auth_check_inflight = false;
                 match auth_result {
-                    Some(Ok(true)) => {},
-                    Some(Ok(false)) => {
+                    Some(Ok(RelayAccessCheck::Allowed(confirmed_at))) if StdInstant::now() < auth_deadline => {
+                        auth_deadline = access_confirmation_deadline(&credential, confirmed_at);
+                    },
+                    Some(Ok(RelayAccessCheck::Allowed(_) | RelayAccessCheck::TransientFailure)) => {
+                        // Only a successful recheck extends the existing confirmation.
+                    },
+                    Some(Ok(RelayAccessCheck::CredentialChanged)) => {
                         let _ = writer.send(Message::Close(None)).await;
                         return Ok(ConnectionExit::CredentialChanged);
                     }
@@ -587,6 +627,10 @@ async fn run_connection(
                     }
                     None => return Err("AtrisHub credential watchdog channel closed unexpectedly.".into()),
                 }
+            },
+            _ = access_expiry => {
+                let _ = writer.send(Message::Close(None)).await;
+                return Err("AtrisHub access confirmation expired while the relay was connected.".into());
             },
             _ = watchdog => {
                 let now = StdInstant::now();
@@ -748,22 +792,30 @@ fn close_message(
     }
 }
 
-async fn credential_still_current(
+async fn check_relay_credential(
     app: AppHandle,
-    expected: &DesktopSessionCredential,
-) -> Result<bool, String> {
-    let current = load_relay_credential(app).await?;
-    Ok(current
-        .as_ref()
-        .is_some_and(|current| same_credential(current, expected)))
+    expected: DesktopSessionCredential,
+) -> Result<RelayAccessCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AtrisHubAuthState>();
+        atris_auth::revalidate_relay_credential(&app, state.inner(), &expected)
+    })
+    .await
+    .map_err(|error| format!("AtrisBridge remote MCP auth worker failed: {error}"))?
 }
 
-fn same_credential(left: &DesktopSessionCredential, right: &DesktopSessionCredential) -> bool {
-    left.user_id == right.user_id
-        && left.device_id == right.device_id
-        && left.desktop_session_id == right.desktop_session_id
-        && left.session_generation == right.session_generation
-        && left.access_token == right.access_token
+fn access_confirmation_deadline(
+    credential: &DesktopSessionCredential,
+    confirmed_at: StdInstant,
+) -> StdInstant {
+    let now = StdInstant::now();
+    let remaining = credential
+        .access_token_expires_at
+        .min(credential.session_expires_at)
+        .signed_duration_since(chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    (confirmed_at + ACCESS_CONFIRMATION_LIFETIME).min(now + remaining)
 }
 
 async fn send_json(sender: &mpsc::Sender<Message>, value: Value) -> Result<(), String> {
@@ -818,6 +870,25 @@ mod tests {
             ..ready
         };
         assert!(validate_relay_ready(&current, &stale).is_err());
+    }
+
+    #[test]
+    fn relay_access_deadline_is_bounded_by_confirmation_and_credential() {
+        let confirmed_at = StdInstant::now();
+        let mut current = credential();
+        assert_eq!(
+            access_confirmation_deadline(&current, confirmed_at),
+            confirmed_at + ACCESS_CONFIRMATION_LIFETIME
+        );
+
+        current.session_expires_at = Utc::now() - ChronoDuration::seconds(1);
+        let deadline = access_confirmation_deadline(&current, confirmed_at);
+        assert!(deadline <= StdInstant::now());
+
+        current = credential();
+        current.access_token_expires_at = Utc::now() - ChronoDuration::seconds(1);
+        let deadline = access_confirmation_deadline(&current, confirmed_at);
+        assert!(deadline <= StdInstant::now());
     }
 
     #[test]

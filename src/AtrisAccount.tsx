@@ -1,3 +1,4 @@
+import { remoteMcpGrants } from "./lib/remote-mcp-grant-store";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronUp, CloudOff, LogIn, LogOut, ShieldCheck, UserRound, X } from "lucide-react";
@@ -58,6 +59,7 @@ export default function AtrisAccount() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [appNotice, setAppNotice] = useState<string | null>(null);
   const accountRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -76,6 +78,24 @@ export default function AtrisAccount() {
       });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    setAppNotice(null);
+    if (session?.state !== "signed_in") return;
+    let disposed = false;
+    let pending = false;
+    const tick = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const result = await invoke<{ access: { allowed: boolean; announcement: string } }>("atrishub_app_activity");
+        if (!disposed) setAppNotice(result.access.allowed ? result.access.announcement : result.access.announcement || "Cloud features require Premium. Local features remain available.");
+      } catch { if (!disposed) setAppNotice("AtrisHub activity unavailable. Local features remain available."); }
+      finally { pending = false; }
+    };
+    void tick(); const timer = setInterval(tick, 60000);
+    return () => { disposed = true; clearInterval(timer); };
+  }, [session?.state, session?.user?.id]);
 
   useEffect(() => {
     setAvatarFailed(false);
@@ -109,7 +129,9 @@ export default function AtrisAccount() {
         password,
         rememberDevice: remember,
       });
+      remoteMcpGrants.clear();
       setSession(value);
+      void remoteMcpGrants.refresh();
       setPassword("");
       setShowLogin(false);
     } catch (reason) {
@@ -124,7 +146,9 @@ export default function AtrisAccount() {
     setBusy(true);
     setError(null);
     try {
-      setSession(await invoke<AuthSnapshot>("logout_atrishub"));
+      const next = await invoke<AuthSnapshot>("logout_atrishub");
+      remoteMcpGrants.clear();
+      setSession(next);
       setMenuOpen(false);
       setShowLogin(true);
     } catch (reason) {
@@ -147,6 +171,7 @@ export default function AtrisAccount() {
   return (
     <>
       <div className="ab-sidebar-account" ref={accountRef}>
+        {appNotice && <p role="status" className="ab-account-message">{appNotice}</p>}
         {session && session.state !== "signed_out" ? (
           <>
             <button

@@ -12,6 +12,7 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::{
+    continuous::ReconciledInventory,
     database::open_database,
     models::{RemoteFileObservation, RemoteInventoryReport, Workspace},
     provider_sessions::ProviderSessionStore,
@@ -158,6 +159,15 @@ pub async fn prepare_restore_plan(
     id: String,
     sessions: State<'_, ProviderSessionStore>,
 ) -> Result<RestorePlan, String> {
+    prepare_restore_plan_with_inventory(app, id, sessions, None).await
+}
+
+pub(crate) async fn prepare_restore_plan_with_inventory(
+    app: AppHandle,
+    id: String,
+    sessions: State<'_, ProviderSessionStore>,
+    inventory: Option<&ReconciledInventory<'_>>,
+) -> Result<RestorePlan, String> {
     let workspace = find_workspace(&app, &id)?;
     if matches!(workspace.sync_mode, crate::models::SyncMode::TwoWay) {
         return Err(
@@ -170,15 +180,23 @@ pub async fn prepare_restore_plan(
         return Err("Phase 5 currently supports Google Drive restore only.".into());
     }
     ensure_managed_restore_root(&binding.remote_path)?;
-    let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
-        "Google Drive session is not active. Reconnect before preparing a restore.".to_string()
-    })?;
+    if let Some(inventory) = inventory {
+        inventory.validate(&workspace, &binding)?;
+    } else {
+        let token = sessions.google_drive_token(&provider.id)?.ok_or_else(|| {
+            "Google Drive session is not active. Reconnect before preparing a restore.".to_string()
+        })?;
 
-    refresh_local_inventory(&app, &id).await?;
-    refresh_remote_inventory(&app, &id, token).await?;
+        refresh_local_inventory(&app, &id).await?;
+        refresh_remote_inventory(&app, &id, token).await?;
+    }
 
-    let mut connection = open_restore_database(&app)?;
-    create_plan_with_connection(&mut connection, &id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut connection = open_restore_database(&app)?;
+        create_plan_with_connection(&mut connection, &id)
+    })
+    .await
+    .map_err(|error| format!("Transfer planning worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -277,10 +295,13 @@ async fn refresh_local_inventory(app: &AppHandle, id: &str) -> Result<(), String
     let workspace = find_workspace(app, id)?;
     let root = PathBuf::from(workspace.local_path);
     let workspace_id = id.to_string();
-    let outcome = tauri::async_runtime::spawn_blocking(move || scanner::scan(&workspace_id, &root))
-        .await
-        .map_err(|error| format!("Local scan worker failed: {error}"))??;
-    record_scan(app, &outcome.report, &outcome.inventory)
+    let scan_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = scanner::scan(&workspace_id, &root)?;
+        record_scan(&scan_app, &outcome.report, &outcome.inventory)
+    })
+    .await
+    .map_err(|error| format!("Local scan worker failed: {error}"))?
 }
 
 async fn refresh_remote_inventory(app: &AppHandle, id: &str, token: String) -> Result<(), String> {
@@ -290,25 +311,26 @@ async fn refresh_remote_inventory(app: &AppHandle, id: &str, token: String) -> R
         return Err("This provider is not supported by the Phase 5 restore adapter.".into());
     }
     let inventory_app = app.clone();
-    let inventory_path = binding.remote_path.clone();
-    let observations = tauri::async_runtime::spawn_blocking(move || {
-        rclone::list_google_drive_files(&inventory_app, &token, &inventory_path)
+    let workspace_id = id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let observations =
+            rclone::list_google_drive_files(&inventory_app, &token, &binding.remote_path)?;
+        let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
+            sum.checked_add(item.size)
+                .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
+        })?;
+        let report = RemoteInventoryReport {
+            workspace_id,
+            provider_id: provider.id,
+            remote_path: binding.remote_path,
+            scanned_at: Utc::now().to_rfc3339(),
+            file_count: observations.len() as u64,
+            total_bytes,
+        };
+        provider_storage::record_remote_inventory(&inventory_app, &report, &observations)
     })
     .await
-    .map_err(|error| format!("Remote inventory worker failed: {error}"))??;
-    let total_bytes = observations.iter().try_fold(0_u64, |sum, item| {
-        sum.checked_add(item.size)
-            .ok_or_else(|| "Remote inventory size exceeded supported range.".to_string())
-    })?;
-    let report = RemoteInventoryReport {
-        workspace_id: id.to_string(),
-        provider_id: provider.id,
-        remote_path: binding.remote_path,
-        scanned_at: Utc::now().to_rfc3339(),
-        file_count: observations.len() as u64,
-        total_bytes,
-    };
-    provider_storage::record_remote_inventory(app, &report, &observations)
+    .map_err(|error| format!("Remote inventory worker failed: {error}"))?
 }
 
 fn open_restore_database(app: &AppHandle) -> Result<Connection, String> {
@@ -527,10 +549,11 @@ fn create_plan_with_connection(
             )
             .map_err(|error| format!("Could not prepare restore plan item insert: {error}"))?;
 
+        let ignore_matcher = scanner::SyncIgnoreMatcher::new(&workspace_root)?;
         for file in evidence {
             let collides = collision_keys.contains(&portable_path_key(&file.relative_path));
             let decision = if file.remote_present
-                && scanner::is_path_ignored_for_sync(&workspace_root, &file.relative_path)?
+                && ignore_matcher.is_ignored(&file.relative_path)?
             {
                 PlanDecision::Blocked(
                     "Path is excluded by AtrisBridge built-in safety rules or .atrisbridgeignore. Restore will not recreate excluded content."

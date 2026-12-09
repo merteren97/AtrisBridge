@@ -1,3 +1,4 @@
+import { remoteMcpGrants, useRemoteMcpGrants } from "./lib/remote-mcp-grant-store";
 import { useEffect, useRef, useState } from "react";
 import {
   Bot,
@@ -20,7 +21,6 @@ import type {
 import {
   getRemoteMcpRelayStatus,
   listLocalMcpClients,
-  listRemoteMcpClients,
   registerLocalMcpClient,
   retryRemoteMcpRelay,
   revokeRemoteMcpClient,
@@ -106,8 +106,7 @@ function routedHereWithoutRelayPresence(clients: RemoteMcpClientRecord[]): boole
 
 export default function AiClientConnectionsPanel({ onError }: AiClientConnectionsPanelProps) {
   const [clients, setClients] = useState<LocalMcpClientStatus[]>([]);
-  const [remoteClients, setRemoteClients] = useState<RemoteMcpClientRecord[]>([]);
-  const [remoteListError, setRemoteListError] = useState<string | null>(null);
+  const { clients: remoteClients, error: remoteListError } = useRemoteMcpGrants();
   const [relayStatus, setRelayStatus] = useState<RemoteMcpRelayStatus | null>(null);
   const [busy, setBusy] = useState<LocalMcpClientKind | "refresh" | "relay" | null>(null);
   const [remoteBusy, setRemoteBusy] = useState<string | null>(null);
@@ -137,38 +136,28 @@ export default function AiClientConnectionsPanel({ onError }: AiClientConnection
 
   async function refreshRemoteSurface(reportErrors = true) {
     try {
-      const [nextRemoteClients, nextRelayStatus] = await Promise.all([
-        listRemoteMcpClients(),
+      const [snapshot, nextRelayStatus] = await Promise.all([
+        remoteMcpGrants.refresh(),
         getRemoteMcpRelayStatus(),
       ]);
-      setRemoteClients(nextRemoteClients);
-      setRemoteListError(null);
       setRelayStatus(nextRelayStatus);
-      await recoverRelayPresenceIfNeeded(nextRemoteClients, nextRelayStatus);
+      if (snapshot.error && reportErrors) onError(snapshot.error);
+      if (!snapshot.error) {
+        await recoverRelayPresenceIfNeeded(remoteMcpGrants.getSnapshot().clients, nextRelayStatus);
+      }
     } catch (error) {
-      // Never present stale cached grants as authorized after a failed server lookup.
-      setRemoteClients([]);
-      setRemoteListError(String(error));
       if (reportErrors) onError(String(error));
     }
   }
 
   async function refreshClients() {
+    setBusy("refresh");
     try {
-      setBusy("refresh");
-      const [nextClients, nextRemoteClients, nextRelayStatus] = await Promise.all([
-        listLocalMcpClients(),
-        listRemoteMcpClients(),
-        getRemoteMcpRelayStatus(),
+      await Promise.all([
+        listLocalMcpClients().then(setClients),
+        refreshRemoteSurface(),
       ]);
-      setClients(nextClients);
-      setRemoteClients(nextRemoteClients);
-      setRemoteListError(null);
-      setRelayStatus(nextRelayStatus);
-      await recoverRelayPresenceIfNeeded(nextRemoteClients, nextRelayStatus);
     } catch (error) {
-      setRemoteClients([]);
-      setRemoteListError(String(error));
       onError(String(error));
     } finally {
       setBusy(null);
@@ -227,12 +216,12 @@ export default function AiClientConnectionsPanel({ onError }: AiClientConnection
   async function handleRemoteRouteHere(client: RemoteMcpClientRecord) {
     try {
       setRemoteBusy(`route:${client.principal}`);
-      const activated = await routeRemoteMcpClientHere(client.principal);
+      const activated = await remoteMcpGrants.mutate(() => routeRemoteMcpClientHere(client.principal));
       if (!activated) throw new Error("AtrisHub could not find this remote authorization. Refresh the client list and try again.");
-      await refreshRemoteSurface(true);
+      const { error } = remoteMcpGrants.getSnapshot();
+      if (error) onError(error);
     } catch (error) {
       onError(String(error));
-      await refreshRemoteSurface(false);
     } finally {
       setRemoteBusy(null);
     }
@@ -247,11 +236,11 @@ export default function AiClientConnectionsPanel({ onError }: AiClientConnection
       setRemoteBusy(`revoke:${client.principal}`);
       // HTTP 404 is idempotent: the grant was already revoked on AtrisHub.
       // Either outcome must refresh the authoritative server-owned list.
-      await revokeRemoteMcpClient(client.principal);
-      await refreshRemoteSurface(true);
+      await remoteMcpGrants.mutate(() => revokeRemoteMcpClient(client.principal), client.principal);
+      const { error } = remoteMcpGrants.getSnapshot();
+      if (error) onError(error);
     } catch (error) {
       onError(String(error));
-      await refreshRemoteSurface(false);
     } finally {
       setRemoteBusy(null);
     }

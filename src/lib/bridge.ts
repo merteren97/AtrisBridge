@@ -151,6 +151,15 @@ export async function restoreSyncRecovery(recoveryId: string): Promise<SyncRecov
   return invoke<SyncRecoveryEntry>("guarded_restore_sync_recovery", { recoveryId });
 }
 
+export type ContinuousSyncStatusRow = ContinuousSyncStatus & {
+  workspaceName: string;
+  lastDecision: string | null;
+};
+
+export function listContinuousSyncStatuses(): Promise<ContinuousSyncStatusRow[]> {
+  return invoke("list_continuous_sync_statuses");
+}
+
 export async function getContinuousSyncStatus(id: string): Promise<ContinuousSyncStatus> {
   return invoke<ContinuousSyncStatus>("continuous_sync_status", { id });
 }

@@ -1,8 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::Write,
+    fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Deserialize;
@@ -16,6 +20,8 @@ use crate::{
 };
 
 pub const REQUIRED_RCLONE_VERSION: &str = "1.74.4";
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+static VERIFIED_RUNTIME: Mutex<Option<(RuntimeIdentity, RcloneRuntime)>> = Mutex::new(None);
 const DRIVE_SCOPE: &str = "drive.file";
 pub const CRYPT_CHECKSUM_TYPE: &str = "RCLONE_CRYPT_MD5";
 const ENCRYPTION_SENTINEL: &str = ".atrisbridge-key-check";
@@ -39,6 +45,33 @@ const RCLONE_ENV_KEYS: &[&str] = &[
     "RCLONE_CRYPT_NO_DATA_ENCRYPTION",
     "RCLONE_CRYPT_STRICT_NAMES",
 ];
+
+#[derive(PartialEq, Eq)]
+struct RuntimeIdentity {
+    length: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+impl RuntimeIdentity {
+    fn read(executable: &Path) -> Result<Self, String> {
+        let metadata = fs::metadata(executable)
+            .map_err(|error| format!("Could not inspect AtrisBridge rclone sidecar: {error}"))?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|error| {
+                format!("Could not read rclone sidecar modification time: {error}")
+            })?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            file_id: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RcloneRuntime {
@@ -908,10 +941,20 @@ fn locate_runtime(app: &AppHandle) -> Result<RcloneRuntime, String> {
 }
 
 fn validate_runtime(executable: PathBuf, source: &'static str) -> Result<RcloneRuntime, String> {
-    let output = clean_command(&executable)
-        .arg("version")
-        .output()
-        .map_err(|error| format!("Could not execute AtrisBridge rclone sidecar: {error}"))?;
+    let mut cache = VERIFIED_RUNTIME
+        .lock()
+        .map_err(|_| "Rclone runtime verification cache is unavailable.".to_string())?;
+    let identity = RuntimeIdentity::read(&executable)?;
+    if let Some((cached_identity, runtime)) = cache.as_ref() {
+        if *cached_identity == identity
+            && runtime.executable == executable
+            && runtime.source == source
+        {
+            return Ok(runtime.clone());
+        }
+    }
+    *cache = None;
+    let output = probe_version(&executable)?;
     ensure_success("rclone version check", &output)?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -927,11 +970,87 @@ fn validate_runtime(executable: PathBuf, source: &'static str) -> Result<RcloneR
         ));
     }
 
-    Ok(RcloneRuntime {
+    if RuntimeIdentity::read(&executable)? != identity {
+        return Err("AtrisBridge rclone sidecar changed during version verification.".into());
+    }
+
+    let runtime = RcloneRuntime {
         executable,
         version: version.to_string(),
         source,
-    })
+    };
+    *cache = Some((identity, runtime.clone()));
+    Ok(runtime)
+}
+
+// Use regular files so a child that inherits either output handle cannot keep
+// version verification waiting for an end-of-file signal after rclone exits.
+struct VersionProbeOutput(PathBuf);
+
+impl VersionProbeOutput {
+    fn create() -> Result<(Self, fs::File), String> {
+        let path = std::env::temp_dir().join(format!(
+            "atrisbridge-rclone-version-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let file = fs::File::create_new(&path)
+            .map_err(|error| format!("Could not capture AtrisBridge rclone version: {error}"))?;
+        Ok((Self(path), file))
+    }
+
+    fn read(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        fs::File::open(&self.0)
+            .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes))
+            .map_err(|error| format!("Could not read AtrisBridge rclone version: {error}"))?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for VersionProbeOutput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn probe_version(executable: &Path) -> Result<Output, String> {
+    let (stdout, stdout_file) = VersionProbeOutput::create()?;
+    let (stderr, stderr_file) = VersionProbeOutput::create()?;
+    let mut child = clean_command(executable)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .map_err(|error| format!("Could not execute AtrisBridge rclone sidecar: {error}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Output {
+                    status,
+                    stdout: stdout.read()?,
+                    stderr: stderr.read()?,
+                });
+            }
+            Ok(None) if started.elapsed() < VERSION_PROBE_TIMEOUT => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                if child.kill().is_ok() {
+                    let _ = child.wait();
+                } else {
+                    let _ = child.try_wait();
+                }
+                return match result {
+                    Ok(_) => Err("AtrisBridge rclone version check timed out.".into()),
+                    Err(error) => Err(format!(
+                        "Could not wait for AtrisBridge rclone version: {error}"
+                    )),
+                };
+            }
+        }
+    }
 }
 
 fn drive_command(runtime: &RcloneRuntime, token: &str) -> Command {
@@ -1046,6 +1165,19 @@ fn extract_account_label(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_probe_read_is_bounded_without_waiting_for_the_writer_to_close() {
+        let (output, mut writer) = VersionProbeOutput::create().expect("output capture");
+        writer
+            .write_all(&vec![b'a'; 32 * 1024])
+            .expect("version output");
+        assert_eq!(output.read().expect("bounded read").len(), 16 * 1024);
+        drop(writer);
+        let path = output.0.clone();
+        drop(output);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn requires_the_pinned_sidecar_version() {

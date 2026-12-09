@@ -61,6 +61,14 @@ export async function listAiPermissions(
   return invoke<AiPermissionRecord[]>("list_ai_permissions", { workspaceId, clientId });
 }
 
+export function applyAiPermissionPreset(
+  workspaceIds: string[],
+  clientId: string,
+  rules: Record<string, AiPermissionRule>,
+): Promise<Record<string, AiPermissionRecord[]>> {
+  return invoke("apply_ai_permission_preset", { workspaceIds, clientId, rules });
+}
+
 export async function setAiPermission(
   workspaceId: string,
   clientId: string,

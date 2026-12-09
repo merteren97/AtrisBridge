@@ -1,10 +1,7 @@
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ACTIVITY_ALERTS_EVENT, activityAlertsEnabled } from "./activity-preferences";
-import {
-  getContinuousSyncStatus,
-  listWorkspaces,
-} from "./lib/bridge";
+import { useContinuousSyncStatuses } from "./lib/continuous-status";
 import type { ContinuousSyncStatus } from "./types";
 import "./desktop-activity.css";
 
@@ -23,6 +20,7 @@ function latestMessage(status: ContinuousSyncStatus) {
 }
 
 export default function DesktopActivityCenter() {
+  const { rows, loaded, error } = useContinuousSyncStatuses();
   const [toast, setToast] = useState<Toast | null>(null);
   const previousStatuses = useRef<Map<string, ContinuousSyncStatus>>(new Map());
   const notificationKeys = useRef<Set<string>>(new Set());
@@ -38,7 +36,7 @@ export default function DesktopActivityCenter() {
   }, []);
 
   useEffect(() => {
-    let disposed = false;
+    if (!loaded || error) return;
 
     const deliverAlert = (title: string, message: string, kind: Toast["kind"], key: string) => {
       if (notificationKeys.current.has(key)) return;
@@ -55,68 +53,43 @@ export default function DesktopActivityCenter() {
       }
     };
 
-    const refresh = async () => {
-      try {
-        const workspaces = await listWorkspaces();
-        const statusRows = await Promise.all(
-          workspaces.map(async (workspace) => ({
-            workspace,
-            status: await getContinuousSyncStatus(workspace.id),
-          })),
-        );
-        if (disposed) return;
+    if (initialized.current) {
+      for (const status of rows) {
+        const previous = previousStatuses.current.get(status.workspaceId);
+        const eventKey = status.lastEventAt ?? status.lastCycleCompletedAt ?? status.lastMessage ?? "state";
 
-        if (initialized.current) {
-          for (const row of statusRows) {
-            const previous = previousStatuses.current.get(row.workspace.id);
-            const status = row.status;
-            const eventKey = status.lastEventAt ?? status.lastCycleCompletedAt ?? status.lastMessage ?? "state";
-
-            if (
-              (status.state === "attention" || status.state === "error") &&
-              previous?.state !== status.state
-            ) {
-              deliverAlert(
-                `${row.workspace.name} needs attention`,
-                latestMessage(status),
-                "warning",
-                `${row.workspace.id}:${status.state}:${eventKey}`,
-              );
-            }
-
-            if (
-              previous &&
-              (previous.state === "running" || previous.state === "debouncing") &&
-              status.state === "idle" &&
-              status.lastSuccessAt &&
-              status.lastSuccessAt !== previous.lastSuccessAt
-            ) {
-              deliverAlert(
-                `${row.workspace.name} is up to date`,
-                status.lastMessage ?? "The latest synchronization cycle completed successfully.",
-                "success",
-                `${row.workspace.id}:success:${status.lastSuccessAt}`,
-              );
-            }
-          }
+        if (
+          (status.state === "attention" || status.state === "error") &&
+          previous?.state !== status.state
+        ) {
+          deliverAlert(
+            `${status.workspaceName} needs attention`,
+            latestMessage(status),
+            "warning",
+            `${status.workspaceId}:${status.state}:${eventKey}`,
+          );
         }
 
-        previousStatuses.current = new Map(
-          statusRows.map((row) => [row.workspace.id, row.status]),
-        );
-        initialized.current = true;
-      } catch {
-        // The Activity page surfaces live polling errors. Background monitoring stays silent.
+        if (
+          previous &&
+          status.lastDecision === "applied" &&
+          status.state === "idle" &&
+          status.lastSuccessAt &&
+          status.lastSuccessAt !== previous.lastSuccessAt
+        ) {
+          deliverAlert(
+            `${status.workspaceName} is up to date`,
+            status.lastMessage ?? "The latest synchronization cycle completed successfully.",
+            "success",
+            `${status.workspaceId}:success:${status.lastSuccessAt}`,
+          );
+        }
       }
-    };
+    }
 
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 3500);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, []);
+    previousStatuses.current = new Map(rows.map((status) => [status.workspaceId, status]));
+    initialized.current = true;
+  }, [rows, loaded, error]);
 
   useEffect(() => {
     if (!toast) return undefined;

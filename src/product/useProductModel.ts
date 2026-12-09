@@ -11,6 +11,7 @@ import {
   getWorkspaceRemoteBinding,
   initializeIgnoreFile,
   listJournalSummaries,
+  getJournalSummary,
   listProviderConnections,
   listWorkspaces,
   removeWorkspace,
@@ -263,8 +264,11 @@ export function useProductModel() {
       setError(null);
       const next = await scanWorkspace(selected.id);
       setReports((current) => ({ ...current, [selected.id]: next }));
-      await refreshWorkspaces();
-      setSelectedId(selected.id);
+      const summary = await getJournalSummary(selected.id);
+      setSummaries((current) => ({ ...current, [selected.id]: summary }));
+      setWorkspaces((current) => current.map((workspace) => workspace.id === selected.id
+        ? { ...workspace, lastScanAt: summary.lastScanAt }
+        : workspace));
     } catch (err) {
       setError(String(err));
     } finally {
